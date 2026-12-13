@@ -275,3 +275,149 @@ async fn e2e_real_workerd_dynamic_isolate_counter_lifecycle() {
 	supervisor.shutdown().await;
 	bridge_task.abort();
 }
+
+#[tokio::test]
+async fn e2e_real_workerd_multi_pool_isolation() {
+	let Some(workerd_bin) = find_workerd_binary() else {
+		eprintln!("skipping e2e_real_workerd_multi_pool_isolation: workerd binary not built yet");
+		return;
+	};
+
+	let make_bundle = |tag: &str| {
+		let mut modules = BTreeMap::new();
+		modules.insert(
+			"index.mjs".to_owned(),
+			BundleModule {
+				kind: ModuleKind::Js,
+				content: format!(
+					r#"
+let localHits = 0;
+export const actors = {{
+  greeter: {{
+    state: {{ tag: "{tag}" }},
+    actions: {{
+      greet(c) {{
+        localHits += 1;
+        return `${{c.state.tag}}:${{localHits}}`;
+      }},
+    }},
+  }},
+}};
+"#
+				),
+			},
+		);
+		ReleaseBundle {
+			main_module: "index.mjs".to_owned(),
+			compatibility_date: "2026-12-11".to_owned(),
+			compatibility_flags: vec![],
+			actors: vec!["greeter".to_owned()],
+			env: BTreeMap::new(),
+			modules,
+		}
+	};
+
+	let store = Arc::new(BundleStore::new());
+	let sha_a = store.put(make_bundle("pool-a")).unwrap();
+	let sha_b = store.put(make_bundle("pool-b")).unwrap();
+
+	let bridge = BridgeState::new(store);
+	bridge.register_pool_token("ns-a", "pool-a", "token-a".to_owned());
+	bridge.register_pool_token("ns-b", "pool-b", "token-b".to_owned());
+
+	let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let bridge_addr = bridge_listener.local_addr().unwrap();
+	let bridge_task = tokio::spawn(async move {
+		let _ = axum::serve(bridge_listener, bridge_router(bridge)).await;
+	});
+
+	let ipc_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let ipc_addr = ipc_probe.local_addr().unwrap();
+	drop(ipc_probe);
+
+	let supervisor = WorkerdSupervisor::spawn(&workerd_bin, ipc_addr, bridge_addr)
+		.expect("spawn real workerd process");
+
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+	let base = format!("http://{ipc_addr}");
+
+	for _ in 0..50 {
+		if let Ok(r) = client.get(format!("{base}/health")).send().await {
+			if r.status().is_success() {
+				break;
+			}
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+
+	// Start greeter in pool-a and pool-b inside the same workerd process
+	for (ns, pool, sha, tok, actor_id) in [
+		("ns-a", "pool-a", &sha_a, "token-a", "a-1"),
+		("ns-b", "pool-b", &sha_b, "token-b", "b-1"),
+	] {
+		let resp = client
+			.post(format!("{base}/internal/actor/start"))
+			.header("x-rivet-cache-key", format!("{ns}:{pool}:{sha}"))
+			.header("x-rivet-bundle-sha", sha)
+			.header(HEADER_POOL_TOKEN, tok)
+			.header(HEADER_NAMESPACE, ns)
+			.header(HEADER_POOL, pool)
+			.json(&serde_json::json!({
+				"actor_id": actor_id,
+				"actor_name": "greeter",
+				"is_new": true,
+				"capability_token": format!("cap-{actor_id}")
+			}))
+			.send()
+			.await
+			.unwrap();
+		assert!(resp.status().is_success());
+	}
+
+	// Verify module-level globals (`localHits`) are strictly isolated between V8 Isolates
+	let res_a: Value = client
+		.post(format!("{base}/internal/actor/action"))
+		.header("x-rivet-cache-key", format!("ns-a:pool-a:{sha_a}"))
+		.header("x-rivet-bundle-sha", &sha_a)
+		.header(HEADER_POOL_TOKEN, "token-a")
+		.header(HEADER_NAMESPACE, "ns-a")
+		.header(HEADER_POOL, "pool-a")
+		.json(&serde_json::json!({ "actor_id": "a-1", "name": "greet", "args": [] }))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(res_a["result"], "pool-a:1");
+
+	let res_b: Value = client
+		.post(format!("{base}/internal/actor/action"))
+		.header("x-rivet-cache-key", format!("ns-b:pool-b:{sha_b}"))
+		.header("x-rivet-bundle-sha", &sha_b)
+		.header(HEADER_POOL_TOKEN, "token-b")
+		.header(HEADER_NAMESPACE, "ns-b")
+		.header(HEADER_POOL, "pool-b")
+		.json(&serde_json::json!({ "actor_id": "b-1", "name": "greet", "args": [] }))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(res_b["result"], "pool-b:1");
+
+	// Cross-pool token spoofing must be rejected by HOST_BRIDGE
+	let spoof = client
+		.get(format!("http://{bridge_addr}/bridge/bundles/{sha_b}"))
+		.header(HEADER_NAMESPACE, "ns-b")
+		.header(HEADER_POOL, "pool-b")
+		.header(HEADER_POOL_TOKEN, "token-a")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(spoof.status(), reqwest::StatusCode::FORBIDDEN);
+
+	supervisor.shutdown().await;
+	bridge_task.abort();
+}

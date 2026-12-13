@@ -26,7 +26,6 @@ const config :Workerd.Config = (
           (name = "actor-shim.mjs", text = embed "actor-shim.mjs"),
         ],
         compatibilityDate = "2026-12-11",
-        compatibilityFlags = ["nodejs_compat"],
         bindings = [
           (name = "LOADER", workerLoader = (id = "rivet-actors")),
           (name = "HOST_BRIDGE", service = "host-bridge"),
