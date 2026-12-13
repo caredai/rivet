@@ -2,12 +2,29 @@
 //
 // Wraps unmodified RivetKit user actor definitions exported from
 // `./__user_entry.mjs` and bridges SQLite (c.db), KV (c.kv), alarms
-// (c.schedule), and lifecycle events back to rivet-workerd-host over
-// `env.HOST_BRIDGE` using per-actor capability tokens.
+// (c.schedule), connections, broadcasts, and WebSockets back to
+// rivet-workerd-host over `env.HOST_BRIDGE` using per-actor capability tokens.
 
 import * as userModule from "./__user_entry.mjs";
 
 const activeActors = new Map();
+
+function bytesToBase64(bytes) {
+	let binary = "";
+	for (let i = 0; i < bytes.length; i++) {
+		binary += String.fromCharCode(bytes[i]);
+	}
+	return btoa(binary);
+}
+
+function base64ToBytes(b64) {
+	const binary = atob(b64);
+	const out = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) {
+		out[i] = binary.charCodeAt(i);
+	}
+	return out;
+}
 
 function resolveActorDefinitions() {
 	if (userModule.registry?.config?.use) {
@@ -107,24 +124,108 @@ function createBridgeClient(env, actorId, capabilityToken) {
 		async destroy() {
 			await call("/destroy", {});
 		},
+		async broadcast(event, args) {
+			await call("/broadcast", { event, args });
+		},
+		async connSend(connId, event, args) {
+			await call(`/conn/${encodeURIComponent(connId)}/send`, { event, args });
+		},
+		async connDisconnect(connId, reason) {
+			await call(`/conn/${encodeURIComponent(connId)}/disconnect`, {
+				reason: reason ?? null,
+			});
+		},
+		async wsSend(connId, kind, data) {
+			await call(`/ws/${encodeURIComponent(connId)}/send`, { kind, data });
+		},
+		async wsClose(connId, code, reason) {
+			await call(`/ws/${encodeURIComponent(connId)}/close`, {
+				code: code ?? null,
+				reason: reason ?? null,
+			});
+		},
 	};
 }
 
-function buildActorContext(record) {
+class BridgeWebSocket {
+	constructor(connId, bridge) {
+		this.connId = connId;
+		this._bridge = bridge;
+		this._listeners = { message: [], close: [] };
+		this.readyState = 1; // OPEN
+	}
+
+	addEventListener(type, fn) {
+		if (this._listeners[type]) {
+			this._listeners[type].push(fn);
+		}
+	}
+
+	removeEventListener(type, fn) {
+		if (this._listeners[type]) {
+			this._listeners[type] = this._listeners[type].filter((f) => f !== fn);
+		}
+	}
+
+	send(data) {
+		if (data instanceof Uint8Array || data instanceof ArrayBuffer) {
+			const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+			return this._bridge.wsSend(this.connId, "binary", bytesToBase64(bytes));
+		}
+		return this._bridge.wsSend(this.connId, "text", String(data));
+	}
+
+	close(code, reason) {
+		this.readyState = 3; // CLOSED
+		return this._bridge.wsClose(this.connId, code, reason);
+	}
+
+	async _emitMessage(kind, data) {
+		const decoded = kind === "binary" ? base64ToBytes(data) : data;
+		const event = { data: decoded };
+		for (const fn of this._listeners.message) {
+			await fn(event);
+		}
+	}
+
+	async _emitClose(code, reason, wasClean) {
+		this.readyState = 3;
+		const event = { code, reason, wasClean };
+		for (const fn of this._listeners.close) {
+			await fn(event);
+		}
+	}
+}
+
+function buildConnObject(record, connId, params = null) {
+	return {
+		id: connId,
+		params,
+		send(eventName, ...args) {
+			return record.bridge.connSend(connId, eventName, args);
+		},
+		disconnect(reason) {
+			return record.bridge.connDisconnect(connId, reason);
+		},
+	};
+}
+
+function buildActorContext(record, conn = null) {
 	return {
 		actorId: record.actorId,
 		name: record.actorName,
 		key: record.key,
 		state: record.state,
 		vars: record.vars,
+		conn,
+		conns: record.conns,
 		db: record.bridge.db,
 		kv: record.bridge.kv,
 		schedule: record.bridge.schedule,
 		sleep: () => record.bridge.sleep(),
 		destroy: () => record.bridge.destroy(),
 		broadcast(eventName, ...args) {
-			// Phase 0: tracked for connection fan-out in Phase 1.
-			record.lastBroadcast = { eventName, args };
+			return record.bridge.broadcast(eventName, args);
 		},
 	};
 }
@@ -170,6 +271,8 @@ async function handleStart(env, body) {
 		vars,
 		bridge,
 		capabilityToken,
+		conns: new Map(),
+		websockets: new Map(),
 	};
 	activeActors.set(actorId, record);
 
@@ -185,7 +288,7 @@ async function handleStart(env, body) {
 }
 
 async function handleAction(body) {
-	const { actor_id: actorId, name, args = [] } = body;
+	const { actor_id: actorId, name, args = [], conn_id: connId = null } = body;
 	const record = activeActors.get(actorId);
 	if (!record) {
 		return Response.json(
@@ -203,11 +306,97 @@ async function handleAction(body) {
 		);
 	}
 
-	const ctx = buildActorContext(record);
+	const conn = connId ? record.conns.get(connId) ?? buildConnObject(record, connId) : null;
+	const ctx = buildActorContext(record, conn);
 	const result = await fn(ctx, ...(Array.isArray(args) ? args : [args]));
 	record.state = ctx.state;
 
 	return Response.json({ result: result ?? null });
+}
+
+async function handleConnPreflight(body) {
+	const { actor_id: actorId, conn_id: connId, params = null } = body;
+	const record = activeActors.get(actorId);
+	if (!record) {
+		return Response.json({ error: `actor "${actorId}" not active` }, { status: 404 });
+	}
+	if (typeof record.def.onBeforeConnect === "function") {
+		const ctx = buildActorContext(record);
+		await record.def.onBeforeConnect(ctx, params, { connId });
+	}
+	return Response.json({ ok: true });
+}
+
+async function handleConnOpen(body) {
+	const { actor_id: actorId, conn_id: connId, params = null } = body;
+	const record = activeActors.get(actorId);
+	if (!record) {
+		return Response.json({ error: `actor "${actorId}" not active` }, { status: 404 });
+	}
+	const conn = buildConnObject(record, connId, params);
+	record.conns.set(connId, conn);
+	if (typeof record.def.onConnect === "function") {
+		const ctx = buildActorContext(record, conn);
+		await record.def.onConnect(ctx, conn);
+	}
+	return Response.json({ ok: true });
+}
+
+async function handleConnClose(body) {
+	const { actor_id: actorId, conn_id: connId } = body;
+	const record = activeActors.get(actorId);
+	if (!record) return Response.json({ ok: true });
+	const conn = record.conns.get(connId) ?? buildConnObject(record, connId);
+	record.conns.delete(connId);
+	record.websockets.delete(connId);
+	if (typeof record.def.onDisconnect === "function") {
+		const ctx = buildActorContext(record, conn);
+		await record.def.onDisconnect(ctx, conn);
+	}
+	return Response.json({ ok: true });
+}
+
+async function handleWsOpen(body) {
+	const { actor_id: actorId, conn_id: connId } = body;
+	const record = activeActors.get(actorId);
+	if (!record) {
+		return Response.json({ error: `actor "${actorId}" not active` }, { status: 404 });
+	}
+	const ws = new BridgeWebSocket(connId, record.bridge);
+	record.websockets.set(connId, ws);
+	if (typeof record.def.onWebSocket === "function") {
+		const conn = record.conns.get(connId) ?? buildConnObject(record, connId);
+		const ctx = buildActorContext(record, conn);
+		await record.def.onWebSocket(ctx, ws);
+	}
+	return Response.json({ ok: true });
+}
+
+async function handleWsMessage(body) {
+	const { actor_id: actorId, conn_id: connId, kind = "text", data = "" } = body;
+	const record = activeActors.get(actorId);
+	const ws = record?.websockets.get(connId);
+	if (ws) {
+		await ws._emitMessage(kind, data);
+	}
+	return Response.json({ ok: true });
+}
+
+async function handleWsClose(body) {
+	const {
+		actor_id: actorId,
+		conn_id: connId,
+		code = 1000,
+		reason = "",
+		was_clean: wasClean = true,
+	} = body;
+	const record = activeActors.get(actorId);
+	const ws = record?.websockets.get(connId);
+	if (ws) {
+		record.websockets.delete(connId);
+		await ws._emitClose(code, reason, wasClean);
+	}
+	return Response.json({ ok: true });
 }
 
 async function handleSerializeState(body) {
@@ -260,22 +449,32 @@ export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
 		try {
-			if (url.pathname === "/internal/actor/start") {
-				return await handleStart(env, await request.json());
+			switch (url.pathname) {
+				case "/internal/actor/start":
+					return await handleStart(env, await request.json());
+				case "/internal/actor/action":
+					return await handleAction(await request.json());
+				case "/internal/actor/conn-preflight":
+					return await handleConnPreflight(await request.json());
+				case "/internal/actor/conn-open":
+					return await handleConnOpen(await request.json());
+				case "/internal/actor/conn-close":
+					return await handleConnClose(await request.json());
+				case "/internal/actor/ws-open":
+					return await handleWsOpen(await request.json());
+				case "/internal/actor/ws-message":
+					return await handleWsMessage(await request.json());
+				case "/internal/actor/ws-close":
+					return await handleWsClose(await request.json());
+				case "/internal/actor/serialize-state":
+					return await handleSerializeState(await request.json());
+				case "/internal/actor/cleanup":
+					return await handleCleanup(await request.json());
+				case "/internal/actor/http":
+					return await handleActorHttp(request);
+				default:
+					return new Response("not found", { status: 404 });
 			}
-			if (url.pathname === "/internal/actor/action") {
-				return await handleAction(await request.json());
-			}
-			if (url.pathname === "/internal/actor/serialize-state") {
-				return await handleSerializeState(await request.json());
-			}
-			if (url.pathname === "/internal/actor/cleanup") {
-				return await handleCleanup(await request.json());
-			}
-			if (url.pathname === "/internal/actor/http") {
-				return await handleActorHttp(request);
-			}
-			return new Response("not found", { status: 404 });
 		} catch (err) {
 			return Response.json(
 				{

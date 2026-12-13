@@ -544,3 +544,211 @@ export const actors = {
 	shard_pool.shutdown().await;
 	bridge_task.abort();
 }
+
+#[tokio::test]
+async fn e2e_real_workerd_websocket_and_conn_lifecycle() {
+	let Some(workerd_bin) = find_workerd_binary() else {
+		eprintln!("skipping e2e_real_workerd_websocket_and_conn_lifecycle: workerd binary not built yet");
+		return;
+	};
+
+	let mut modules = BTreeMap::new();
+	modules.insert(
+		"index.mjs".to_owned(),
+		BundleModule {
+			kind: ModuleKind::Js,
+			content: r#"
+export const actors = {
+  chat: {
+    state: { connected: [], messages: [] },
+    onBeforeConnect(c, params) {
+      if (params?.reject) throw new Error("unauthorized");
+    },
+    onConnect(c, conn) {
+      c.state.connected.push(conn.id);
+    },
+    onWebSocket(c, ws) {
+      ws.addEventListener("message", (ev) => {
+        c.state.messages.push(ev.data);
+      });
+    },
+    onDisconnect(c, conn) {
+      c.state.connected = c.state.connected.filter((id) => id !== conn.id);
+    },
+    actions: {
+      summary(c) {
+        return { connected: c.state.connected, messages: c.state.messages };
+      },
+    },
+  },
+};
+"#
+			.to_owned(),
+		},
+	);
+	let bundle = ReleaseBundle {
+		main_module: "index.mjs".to_owned(),
+		compatibility_date: "2026-12-11".to_owned(),
+		compatibility_flags: vec![],
+		actors: vec!["chat".to_owned()],
+		env: BTreeMap::new(),
+		modules,
+	};
+
+	let store = Arc::new(BundleStore::new());
+	let sha = store.put(bundle).unwrap();
+	let bridge = BridgeState::new(store);
+	bridge.register_pool_token("ns-ws", "pool-ws", "tok-ws".to_owned());
+
+	let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let bridge_addr = bridge_listener.local_addr().unwrap();
+	let bridge_task = tokio::spawn(async move {
+		let _ = axum::serve(bridge_listener, bridge_router(bridge)).await;
+	});
+
+	let ipc_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let ipc_addr = ipc_probe.local_addr().unwrap();
+	drop(ipc_probe);
+
+	let supervisor = WorkerdSupervisor::spawn(&workerd_bin, ipc_addr, bridge_addr)
+		.expect("spawn workerd");
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+	let base = format!("http://{ipc_addr}");
+
+	for _ in 0..50 {
+		if let Ok(r) = client.get(format!("{base}/health")).send().await {
+			if r.status().is_success() {
+				break;
+			}
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+
+	let cache_key = format!("ns-ws:pool-ws:{sha}");
+	let post = |path: &str, body: Value| {
+		let client = client.clone();
+		let url = format!("{base}{path}");
+		let cache_key = cache_key.clone();
+		let sha = sha.clone();
+		async move {
+			client
+				.post(url)
+				.header("x-rivet-cache-key", cache_key)
+				.header("x-rivet-bundle-sha", sha)
+				.header(HEADER_POOL_TOKEN, "tok-ws")
+				.header(HEADER_NAMESPACE, "ns-ws")
+				.header(HEADER_POOL, "pool-ws")
+				.json(&body)
+				.send()
+				.await
+				.unwrap()
+		}
+	};
+
+	assert!(
+		post(
+			"/internal/actor/start",
+			serde_json::json!({
+				"actor_id": "chat-1",
+				"actor_name": "chat",
+				"is_new": true,
+				"capability_token": "cap-chat-1"
+			}),
+		)
+		.await
+		.status()
+		.is_success()
+	);
+
+	// Preflight rejection works
+	let rejected = post(
+		"/internal/actor/conn-preflight",
+		serde_json::json!({
+			"actor_id": "chat-1",
+			"conn_id": "c-bad",
+			"params": { "reject": true }
+		}),
+	)
+	.await;
+	assert_eq!(rejected.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+
+	// Connect + WebSocket open + message + close + disconnect
+	assert!(
+		post(
+			"/internal/actor/conn-open",
+			serde_json::json!({ "actor_id": "chat-1", "conn_id": "c-1", "params": {} }),
+		)
+		.await
+		.status()
+		.is_success()
+	);
+	assert!(
+		post(
+			"/internal/actor/ws-open",
+			serde_json::json!({ "actor_id": "chat-1", "conn_id": "c-1" }),
+		)
+		.await
+		.status()
+		.is_success()
+	);
+	assert!(
+		post(
+			"/internal/actor/ws-message",
+			serde_json::json!({
+				"actor_id": "chat-1",
+				"conn_id": "c-1",
+				"kind": "text",
+				"data": "hello isolate ws"
+			}),
+		)
+		.await
+		.status()
+		.is_success()
+	);
+
+	let summary: Value = post(
+		"/internal/actor/action",
+		serde_json::json!({ "actor_id": "chat-1", "name": "summary", "args": [] }),
+	)
+	.await
+	.json()
+	.await
+	.unwrap();
+	assert_eq!(summary["result"]["connected"], serde_json::json!(["c-1"]));
+	assert_eq!(
+		summary["result"]["messages"],
+		serde_json::json!(["hello isolate ws"])
+	);
+
+	assert!(
+		post(
+			"/internal/actor/ws-close",
+			serde_json::json!({ "actor_id": "chat-1", "conn_id": "c-1", "code": 1000 }),
+		)
+		.await
+		.status()
+		.is_success()
+	);
+	assert!(
+		post(
+			"/internal/actor/conn-close",
+			serde_json::json!({ "actor_id": "chat-1", "conn_id": "c-1" }),
+		)
+		.await
+		.status()
+		.is_success()
+	);
+
+	let after: Value = post(
+		"/internal/actor/action",
+		serde_json::json!({ "actor_id": "chat-1", "name": "summary", "args": [] }),
+	)
+	.await
+	.json()
+	.await
+	.unwrap();
+	assert_eq!(after["result"]["connected"], serde_json::json!([]));
+
+	supervisor.shutdown().await;
+	bridge_task.abort();
+}

@@ -10,7 +10,7 @@ use axum::{
 use base64::Engine as _;
 use rand::RngCore;
 use rivetkit_core::{
-	ActorContext,
+	ActorContext, ConnHandle, WebSocket as CoreWebSocket, WsMessage,
 	sqlite::{BindParam, ColumnValue, SqliteBatchStatement},
 };
 use scc::HashMap as SccHashMap;
@@ -44,6 +44,26 @@ pub struct ActorBridgeEntry {
 	pub capability_token: String,
 	pub namespace: String,
 	pub pool: String,
+	pub connections: Arc<SccHashMap<String, ConnHandle>>,
+	pub websockets: Arc<SccHashMap<String, CoreWebSocket>>,
+}
+
+impl ActorBridgeEntry {
+	pub fn new(
+		ctx: ActorContext,
+		capability_token: String,
+		namespace: String,
+		pool: String,
+	) -> Self {
+		Self {
+			ctx,
+			capability_token,
+			namespace,
+			pool,
+			connections: Arc::new(SccHashMap::new()),
+			websockets: Arc::new(SccHashMap::new()),
+		}
+	}
 }
 
 /// Shared state for the local `HOST_BRIDGE` Axum server called by `workerd` isolates.
@@ -86,7 +106,11 @@ impl BridgeState {
 		let _ = self.actors.remove_sync(actor_id);
 	}
 
-	fn authorize_actor(&self, actor_id: &str, headers: &HeaderMap) -> Result<ActorContext, Response> {
+	fn authorize_actor_entry(
+		&self,
+		actor_id: &str,
+		headers: &HeaderMap,
+	) -> Result<ActorBridgeEntry, Response> {
 		let Some(provided) = headers
 			.get(HEADER_CAPABILITY_TOKEN)
 			.and_then(|v| v.to_str().ok())
@@ -94,10 +118,7 @@ impl BridgeState {
 			return Err((StatusCode::UNAUTHORIZED, "missing capability token").into_response());
 		};
 
-		let Some(entry) = self
-			.actors
-			.read_sync(actor_id, |_, v| v.clone())
-		else {
+		let Some(entry) = self.actors.read_sync(actor_id, |_, v| v.clone()) else {
 			return Err((StatusCode::NOT_FOUND, "actor not registered").into_response());
 		};
 
@@ -105,7 +126,11 @@ impl BridgeState {
 			return Err((StatusCode::FORBIDDEN, "invalid capability token").into_response());
 		}
 
-		Ok(entry.ctx)
+		Ok(entry)
+	}
+
+	fn authorize_actor(&self, actor_id: &str, headers: &HeaderMap) -> Result<ActorContext, Response> {
+		self.authorize_actor_entry(actor_id, headers).map(|e| e.ctx)
 	}
 
 	fn authorize_pool(&self, headers: &HeaderMap) -> Result<(), Response> {
@@ -147,6 +172,14 @@ pub fn bridge_router(state: BridgeState) -> Router {
 		.route("/bridge/actor/{actor_id}/alarm", post(handle_set_alarm))
 		.route("/bridge/actor/{actor_id}/sleep", post(handle_sleep))
 		.route("/bridge/actor/{actor_id}/destroy", post(handle_destroy))
+		.route("/bridge/actor/{actor_id}/broadcast", post(handle_broadcast))
+		.route("/bridge/actor/{actor_id}/conn/{conn_id}/send", post(handle_conn_send))
+		.route(
+			"/bridge/actor/{actor_id}/conn/{conn_id}/disconnect",
+			post(handle_conn_disconnect),
+		)
+		.route("/bridge/actor/{actor_id}/ws/{conn_id}/send", post(handle_ws_send))
+		.route("/bridge/actor/{actor_id}/ws/{conn_id}/close", post(handle_ws_close))
 		.route("/bridge/outbound", post(handle_outbound_proxy))
 		.with_state(state)
 }
@@ -559,6 +592,132 @@ async fn handle_destroy(
 		Ok(()) => StatusCode::NO_CONTENT.into_response(),
 		Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
 	}
+}
+
+#[derive(Deserialize)]
+struct EventSendRequest {
+	event: String,
+	#[serde(default)]
+	args: serde_json::Value,
+}
+
+async fn handle_broadcast(
+	State(state): State<BridgeState>,
+	Path(actor_id): Path<String>,
+	headers: HeaderMap,
+	Json(req): Json<EventSendRequest>,
+) -> Response {
+	let ctx = match state.authorize_actor(&actor_id, &headers) {
+		Ok(ctx) => ctx,
+		Err(resp) => return resp,
+	};
+	let bytes = match serde_json::to_vec(&req.args) {
+		Ok(b) => b,
+		Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+	};
+	ctx.broadcast(&req.event, &bytes);
+	StatusCode::NO_CONTENT.into_response()
+}
+
+async fn handle_conn_send(
+	State(state): State<BridgeState>,
+	Path((actor_id, conn_id)): Path<(String, String)>,
+	headers: HeaderMap,
+	Json(req): Json<EventSendRequest>,
+) -> Response {
+	let entry = match state.authorize_actor_entry(&actor_id, &headers) {
+		Ok(e) => e,
+		Err(resp) => return resp,
+	};
+	let Some(conn) = entry.connections.read_sync(&conn_id, |_, c| c.clone()) else {
+		return (StatusCode::NOT_FOUND, "connection not found").into_response();
+	};
+	let bytes = match serde_json::to_vec(&req.args) {
+		Ok(b) => b,
+		Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+	};
+	conn.send(&req.event, &bytes);
+	StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+struct DisconnectRequest {
+	#[serde(default)]
+	reason: Option<String>,
+}
+
+async fn handle_conn_disconnect(
+	State(state): State<BridgeState>,
+	Path((actor_id, conn_id)): Path<(String, String)>,
+	headers: HeaderMap,
+	Json(req): Json<DisconnectRequest>,
+) -> Response {
+	let entry = match state.authorize_actor_entry(&actor_id, &headers) {
+		Ok(e) => e,
+		Err(resp) => return resp,
+	};
+	let Some(conn) = entry.connections.read_sync(&conn_id, |_, c| c.clone()) else {
+		return (StatusCode::NOT_FOUND, "connection not found").into_response();
+	};
+	match conn.disconnect(req.reason.as_deref()).await {
+		Ok(()) => StatusCode::NO_CONTENT.into_response(),
+		Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+	}
+}
+
+#[derive(Deserialize)]
+struct WsSendRequest {
+	kind: String,
+	data: String,
+}
+
+async fn handle_ws_send(
+	State(state): State<BridgeState>,
+	Path((actor_id, conn_id)): Path<(String, String)>,
+	headers: HeaderMap,
+	Json(req): Json<WsSendRequest>,
+) -> Response {
+	let entry = match state.authorize_actor_entry(&actor_id, &headers) {
+		Ok(e) => e,
+		Err(resp) => return resp,
+	};
+	let Some(ws) = entry.websockets.read_sync(&conn_id, |_, w| w.clone()) else {
+		return (StatusCode::NOT_FOUND, "websocket not found").into_response();
+	};
+	let msg = match req.kind.as_str() {
+		"binary" => match base64::engine::general_purpose::STANDARD.decode(&req.data) {
+			Ok(bytes) => WsMessage::Binary(bytes),
+			Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+		},
+		_ => WsMessage::Text(req.data),
+	};
+	ws.send(msg);
+	StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+struct WsCloseRequest {
+	#[serde(default)]
+	code: Option<u16>,
+	#[serde(default)]
+	reason: Option<String>,
+}
+
+async fn handle_ws_close(
+	State(state): State<BridgeState>,
+	Path((actor_id, conn_id)): Path<(String, String)>,
+	headers: HeaderMap,
+	Json(req): Json<WsCloseRequest>,
+) -> Response {
+	let entry = match state.authorize_actor_entry(&actor_id, &headers) {
+		Ok(e) => e,
+		Err(resp) => return resp,
+	};
+	let Some(ws) = entry.websockets.read_sync(&conn_id, |_, w| w.clone()) else {
+		return (StatusCode::NOT_FOUND, "websocket not found").into_response();
+	};
+	ws.close(req.code, req.reason).await;
+	StatusCode::NO_CONTENT.into_response()
 }
 
 #[cfg(test)]

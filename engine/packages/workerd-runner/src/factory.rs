@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use rivetkit_core::{
 	ActorConfig, ActorEvent, ActorFactory, ActorHttpResponse, ActorStart, Response, StateDelta,
-	actor::task_types::ShutdownKind,
+	WsMessage, actor::task_types::ShutdownKind,
 };
 use serde_json::Value;
 
@@ -91,15 +93,13 @@ async fn run_actor_loop(
 	let actor_name = start.ctx.name().to_owned();
 	let capability_token = generate_capability_token();
 
-	bridge.register_actor(
-		actor_id.clone(),
-		ActorBridgeEntry {
-			ctx: start.ctx.clone(),
-			capability_token: capability_token.clone(),
-			namespace: target.namespace.clone(),
-			pool: target.pool.clone(),
-		},
+	let entry = ActorBridgeEntry::new(
+		start.ctx.clone(),
+		capability_token.clone(),
+		target.namespace.clone(),
+		target.pool.clone(),
 	);
+	bridge.register_actor(actor_id.clone(), entry.clone());
 	let _guard = ActorBridgeGuard {
 		bridge: bridge.clone(),
 		actor_id: actor_id.clone(),
@@ -134,6 +134,7 @@ async fn run_actor_loop(
 			ActorEvent::Action {
 				name,
 				args,
+				conn,
 				reply,
 				..
 			} => {
@@ -142,6 +143,7 @@ async fn run_actor_loop(
 					"actor_id": actor_id,
 					"name": name,
 					"args": args_json,
+					"conn_id": conn.as_ref().map(|c| c.id()),
 				});
 				let outcome = target
 					.post_json("/internal/actor/action", &payload)
@@ -224,15 +226,128 @@ async fn run_actor_loop(
 				reply.send(outcome);
 				break;
 			}
-			ActorEvent::ConnectionPreflight { reply, .. }
-			| ActorEvent::ConnectionOpen { reply, .. }
-			| ActorEvent::SubscribeRequest { reply, .. }
+			ActorEvent::ConnectionPreflight {
+				conn,
+				params,
+				reply,
+				..
+			} => {
+				let params_json =
+					serde_json::from_slice::<Value>(&params).unwrap_or(Value::Null);
+				let payload = serde_json::json!({
+					"actor_id": actor_id,
+					"conn_id": conn.id(),
+					"params": params_json,
+				});
+				let outcome = target
+					.post_json("/internal/actor/conn-preflight", &payload)
+					.await
+					.map(|_| ());
+				reply.send(outcome);
+			}
+			ActorEvent::ConnectionOpen { conn, reply, .. } => {
+				let conn_id = conn.id().to_owned();
+				let params_json =
+					serde_json::from_slice::<Value>(&conn.params()).unwrap_or(Value::Null);
+				let _ = entry.connections.remove_sync(&conn_id);
+				let _ = entry.connections.insert_sync(conn_id.clone(), conn.clone());
+				let payload = serde_json::json!({
+					"actor_id": actor_id,
+					"conn_id": conn_id,
+					"params": params_json,
+					"hibernatable": conn.is_hibernatable(),
+				});
+				let outcome = target
+					.post_json("/internal/actor/conn-open", &payload)
+					.await
+					.map(|_| ());
+				reply.send(outcome);
+			}
+			ActorEvent::ConnectionClosed { conn } => {
+				let conn_id = conn.id().to_owned();
+				let _ = entry.connections.remove_sync(&conn_id);
+				let _ = entry.websockets.remove_sync(&conn_id);
+				let payload = serde_json::json!({
+					"actor_id": actor_id,
+					"conn_id": conn_id,
+				});
+				let _ = target.post_json("/internal/actor/conn-close", &payload).await;
+			}
+			ActorEvent::WebSocketOpen {
+				conn, ws, reply, ..
+			} => {
+				let conn_id = conn.id().to_owned();
+				let _ = entry.connections.remove_sync(&conn_id);
+				let _ = entry.connections.insert_sync(conn_id.clone(), conn.clone());
+				let _ = entry.websockets.remove_sync(&conn_id);
+				let _ = entry.websockets.insert_sync(conn_id.clone(), ws.clone());
+
+				// Forward incoming client WebSocket frames to the Isolate
+				let msg_target = target.clone();
+				let msg_actor_id = actor_id.clone();
+				let msg_conn_id = conn_id.clone();
+				ws.configure_message_event_callback(Some(Arc::new(move |msg, _idx| {
+					let (kind, data) = match msg {
+						WsMessage::Text(text) => ("text", text),
+						WsMessage::Binary(bytes) => (
+							"binary",
+							base64::engine::general_purpose::STANDARD.encode(bytes),
+						),
+					};
+					let t = msg_target.clone();
+					let payload = serde_json::json!({
+						"actor_id": msg_actor_id,
+						"conn_id": msg_conn_id,
+						"kind": kind,
+						"data": data,
+					});
+					tokio::spawn(async move {
+						if let Err(err) = t.post_json("/internal/actor/ws-message", &payload).await {
+							tracing::warn!(?err, "failed to forward ws message to isolate");
+						}
+					});
+					Ok(())
+				})));
+
+				// Forward WebSocket close events to the Isolate
+				let close_target = target.clone();
+				let close_actor_id = actor_id.clone();
+				let close_conn_id = conn_id.clone();
+				let close_ws_map = entry.websockets.clone();
+				ws.configure_close_event_callback(Some(Arc::new(
+					move |code, reason, was_clean| {
+						let t = close_target.clone();
+						let a_id = close_actor_id.clone();
+						let c_id = close_conn_id.clone();
+						let ws_map = close_ws_map.clone();
+						Box::pin(async move {
+							let _ = ws_map.remove_sync(&c_id);
+							let payload = serde_json::json!({
+								"actor_id": a_id,
+								"conn_id": c_id,
+								"code": code,
+								"reason": reason,
+								"was_clean": was_clean,
+							});
+							let _ = t.post_json("/internal/actor/ws-close", &payload).await;
+							Ok(())
+						})
+					},
+				)));
+
+				let payload = serde_json::json!({
+					"actor_id": actor_id,
+					"conn_id": conn_id,
+				});
+				let outcome = target
+					.post_json("/internal/actor/ws-open", &payload)
+					.await
+					.map(|_| ());
+				reply.send(outcome);
+			}
+			ActorEvent::SubscribeRequest { reply, .. }
 			| ActorEvent::DisconnectConn { reply, .. }
 			| ActorEvent::RunWake { reply, .. } => {
-				reply.send(Ok(()));
-			}
-			ActorEvent::ConnectionClosed { .. } => {}
-			ActorEvent::WebSocketOpen { reply, .. } => {
 				reply.send(Ok(()));
 			}
 			ActorEvent::QueueSend { reply, .. } => {
