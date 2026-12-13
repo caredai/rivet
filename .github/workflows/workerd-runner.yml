@@ -1,0 +1,110 @@
+name: workerd-runner
+
+on:
+  push:
+    branches:
+      - "*-cared"
+    paths:
+      - "engine/packages/workerd-runner/**"
+      - "rivetkit-typescript/packages/workerd-driver/**"
+      - "docker/workerd-runner/**"
+      - ".github/workflows/workerd-runner.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  pull_request:
+    paths:
+      - "engine/packages/workerd-runner/**"
+      - "rivetkit-typescript/packages/workerd-driver/**"
+      - "docker/workerd-runner/**"
+      - ".github/workflows/workerd-runner.yml"
+  workflow_dispatch:
+    inputs:
+      push_image:
+        description: "Push image to GHCR"
+        type: boolean
+        default: true
+
+env:
+  WORKERD_VERSION: v1.20261211.1
+
+jobs:
+  test:
+    name: Unit & workerd E2E tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          RUST_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libpq-dev protobuf-compiler
+
+      - name: Download unmodified workerd binary
+        run: |
+          curl -fsSL "https://github.com/cloudflare/workerd/releases/download/${WORKERD_VERSION}/workerd-linux-64.gz" \
+            -o /tmp/workerd.gz
+          gunzip -c /tmp/workerd.gz | sudo tee /usr/local/bin/workerd >/dev/null
+          sudo chmod +x /usr/local/bin/workerd
+          rm -f /tmp/workerd.gz
+          /usr/local/bin/workerd --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run rivet-workerd-runner tests
+        env:
+          RIVET_WORKERD_BIN: /usr/local/bin/workerd
+          NO_PROXY: 127.0.0.1,localhost
+        run: cargo test -p rivet-workerd-runner --lib --test e2e_workerd -- --nocapture
+
+  docker:
+    name: Build workerd-runner Docker image
+    runs-on: ubuntu-latest
+    needs: [test]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push_image)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/rivet-workerd-runner
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/workerd-runner/Dockerfile
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push_image) }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            WORKERD_VERSION=${{ env.WORKERD_VERSION }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
