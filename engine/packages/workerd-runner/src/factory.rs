@@ -4,8 +4,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use rivetkit_core::{
-	ActorConfig, ActorEvent, ActorFactory, ActorHttpResponse, ActorStart, Response, StateDelta,
-	WsMessage, actor::task_types::ShutdownKind,
+	ActorConfig, ActorEvent, ActorFactory, ActorHttpResponse, ActorStart, RequestSaveOpts, Response,
+	StateDelta, WsMessage, actor::task_types::ShutdownKind,
 };
 use serde_json::Value;
 
@@ -84,6 +84,21 @@ pub fn build_workerd_actor_factory(
 	})
 }
 
+fn cbor_decode_json(bytes: &[u8]) -> Value {
+	if bytes.is_empty() {
+		return Value::Null;
+	}
+	ciborium::from_reader::<Value, _>(std::io::Cursor::new(bytes))
+		.or_else(|_| serde_json::from_slice::<Value>(bytes))
+		.unwrap_or(Value::Null)
+}
+
+fn cbor_encode_json(value: &Value) -> Result<Vec<u8>> {
+	let mut buf = Vec::new();
+	ciborium::into_writer(value, &mut buf).context("encode value as CBOR")?;
+	Ok(buf)
+}
+
 async fn run_actor_loop(
 	mut start: ActorStart,
 	bridge: BridgeState,
@@ -108,11 +123,13 @@ async fn run_actor_loop(
 	let snapshot_json = start
 		.snapshot
 		.as_deref()
-		.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+		.filter(|b| !b.is_empty())
+		.map(cbor_decode_json);
 	let input_json = start
 		.input
 		.as_deref()
-		.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+		.filter(|b| !b.is_empty())
+		.map(cbor_decode_json);
 
 	let start_payload = serde_json::json!({
 		"actor_id": actor_id,
@@ -128,6 +145,7 @@ async fn run_actor_loop(
 		.post_json("/internal/actor/start", &start_payload)
 		.await
 		.with_context(|| format!("start actor `{actor_id}` in workerd isolate"))?;
+	start.ctx.request_save(RequestSaveOpts::default());
 
 	while let Some(event) = start.events.recv().await {
 		match event {
@@ -138,7 +156,11 @@ async fn run_actor_loop(
 				reply,
 				..
 			} => {
-				let args_json = serde_json::from_slice::<Value>(&args).unwrap_or(Value::Array(vec![]));
+				let args_json = if args.is_empty() {
+					Value::Array(vec![])
+				} else {
+					cbor_decode_json(&args)
+				};
 				let payload = serde_json::json!({
 					"actor_id": actor_id,
 					"name": name,
@@ -148,10 +170,10 @@ async fn run_actor_loop(
 				let outcome = target
 					.post_json("/internal/actor/action", &payload)
 					.await
-					.and_then(|v| {
-						serde_json::to_vec(&v.get("result").cloned().unwrap_or(Value::Null))
-							.context("encode action result")
-					});
+					.and_then(|v| cbor_encode_json(&v.get("result").cloned().unwrap_or(Value::Null)));
+				if outcome.is_ok() {
+					start.ctx.request_save(RequestSaveOpts::default());
+				}
 				reply.send(outcome);
 			}
 			ActorEvent::HttpRequest { request, reply, .. } => {
@@ -204,8 +226,7 @@ async fn run_actor_loop(
 					.post_json("/internal/actor/serialize-state", &payload)
 					.await
 					.and_then(|v| {
-						let bytes = serde_json::to_vec(&v.get("state").cloned().unwrap_or(Value::Null))
-							.context("encode serialized state")?;
+						let bytes = cbor_encode_json(&v.get("state").cloned().unwrap_or(Value::Null))?;
 						Ok(vec![StateDelta::ActorState(bytes)])
 					});
 				reply.send(outcome);
@@ -224,7 +245,6 @@ async fn run_actor_loop(
 					.await
 					.map(|_| ());
 				reply.send(outcome);
-				break;
 			}
 			ActorEvent::ConnectionPreflight {
 				conn,
@@ -232,8 +252,7 @@ async fn run_actor_loop(
 				reply,
 				..
 			} => {
-				let params_json =
-					serde_json::from_slice::<Value>(&params).unwrap_or(Value::Null);
+				let params_json = cbor_decode_json(&params);
 				let payload = serde_json::json!({
 					"actor_id": actor_id,
 					"conn_id": conn.id(),
@@ -247,8 +266,7 @@ async fn run_actor_loop(
 			}
 			ActorEvent::ConnectionOpen { conn, reply, .. } => {
 				let conn_id = conn.id().to_owned();
-				let params_json =
-					serde_json::from_slice::<Value>(&conn.params()).unwrap_or(Value::Null);
+				let params_json = cbor_decode_json(&conn.params());
 				let _ = entry.connections.remove_sync(&conn_id);
 				let _ = entry.connections.insert_sync(conn_id.clone(), conn.clone());
 				let payload = serde_json::json!({
@@ -362,6 +380,10 @@ async fn run_actor_loop(
 			}
 		}
 	}
+
+	let _ = target
+		.post_json("/internal/actor/evict", &serde_json::json!({ "actor_id": actor_id }))
+		.await;
 
 	Ok(())
 }

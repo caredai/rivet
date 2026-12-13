@@ -152,7 +152,11 @@ impl PoolManager {
 
 		let mut registry = CoreRegistry::new();
 		for actor_name in &bundle.actors {
-			let actor_cfg = ActorConfig::default();
+			let actor_cfg = ActorConfig {
+				has_state: true,
+				has_database: true,
+				..ActorConfig::default()
+			};
 			let factory = build_workerd_actor_factory(actor_cfg, self.bridge.clone(), target.clone());
 			registry.register(actor_name, factory);
 		}

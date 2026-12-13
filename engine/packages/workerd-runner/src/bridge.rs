@@ -611,10 +611,10 @@ async fn handle_broadcast(
 		Ok(ctx) => ctx,
 		Err(resp) => return resp,
 	};
-	let bytes = match serde_json::to_vec(&req.args) {
-		Ok(b) => b,
-		Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
-	};
+	let mut bytes = Vec::new();
+	if let Err(err) = ciborium::into_writer(&req.args, &mut bytes) {
+		return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+	}
 	ctx.broadcast(&req.event, &bytes);
 	StatusCode::NO_CONTENT.into_response()
 }
@@ -632,10 +632,10 @@ async fn handle_conn_send(
 	let Some(conn) = entry.connections.read_sync(&conn_id, |_, c| c.clone()) else {
 		return (StatusCode::NOT_FOUND, "connection not found").into_response();
 	};
-	let bytes = match serde_json::to_vec(&req.args) {
-		Ok(b) => b,
-		Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
-	};
+	let mut bytes = Vec::new();
+	if let Err(err) = ciborium::into_writer(&req.args, &mut bytes) {
+		return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+	}
 	conn.send(&req.event, &bytes);
 	StatusCode::NO_CONTENT.into_response()
 }

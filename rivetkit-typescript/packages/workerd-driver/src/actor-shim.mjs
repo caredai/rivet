@@ -416,16 +416,18 @@ async function handleCleanup(body) {
 	}
 
 	const ctx = buildActorContext(record);
-	try {
-		if (reason === "destroy" && typeof record.def.onDestroy === "function") {
-			await record.def.onDestroy(ctx);
-		} else if (typeof record.def.onSleep === "function") {
-			await record.def.onSleep(ctx);
-		}
-	} finally {
-		activeActors.delete(actorId);
+	if (reason === "destroy" && typeof record.def.onDestroy === "function") {
+		await record.def.onDestroy(ctx);
+	} else if (typeof record.def.onSleep === "function") {
+		await record.def.onSleep(ctx);
 	}
 
+	return Response.json({ ok: true });
+}
+
+async function handleEvict(body) {
+	const { actor_id: actorId } = body;
+	activeActors.delete(actorId);
 	return Response.json({ ok: true });
 }
 
@@ -470,6 +472,8 @@ export default {
 					return await handleSerializeState(await request.json());
 				case "/internal/actor/cleanup":
 					return await handleCleanup(await request.json());
+				case "/internal/actor/evict":
+					return await handleEvict(await request.json());
 				case "/internal/actor/http":
 					return await handleActorHttp(request);
 				default:
