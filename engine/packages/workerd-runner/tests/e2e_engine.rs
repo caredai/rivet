@@ -59,6 +59,13 @@ export const actors = {
         "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)"
       );
     },
+    async onRequest(c, req) {
+      const url = new URL(req.url);
+      if (url.pathname.endsWith("/ping")) {
+        return Response.json({ pong: true, wakeCount: c.state.wakeCount });
+      }
+      return new Response("not found", { status: 404 });
+    },
     actions: {
       async addNote(c, text) {
         await c.db.execute("INSERT INTO notes (body) VALUES (?)", [text]);
@@ -71,6 +78,20 @@ export const actors = {
           items: res.rows.map((r) => r[0]),
           wakeCount: c.state.wakeCount,
         };
+      },
+      async kvRoundTrip(c, key, value) {
+        await c.kv.put(key, value);
+        const got = await c.kv.get(key);
+        return { got };
+      },
+      async queueRoundTrip(c, name, payload) {
+        await c.queue.send(name, payload);
+        const msg = await c.queue.next({ names: [name], timeoutMs: 2000 });
+        return { msg };
+      },
+      async scheduleNote(c, delayMs, text) {
+        const eventId = await c.schedule.after(delayMs, "addNote", text);
+        return { eventId };
       },
       async triggerSleep(c) {
         await c.sleep();
@@ -255,12 +276,33 @@ async fn e2e_three_way_rivet_engine_workerd_runner_depot_sqlite() {
 		serde_json::json!(["hello-depot", "from-workerd-isolate"])
 	);
 
-	// 5. Trigger sleep (tears down actor in Isolate), then wake fresh from Depot SQLite!
+	// 5. Verify KV, Queue, and Schedule (alarm wake across sleep!).
+	let kv_res: Value = handle
+		.action("kvRoundTrip", vec![serde_json::json!("meta"), serde_json::json!({"ok": true})])
+		.await
+		.expect("kvRoundTrip");
+	assert_eq!(kv_res["got"], serde_json::json!({"ok": true}));
+
+	let q_res: Value = handle
+		.action("queueRoundTrip", vec![serde_json::json!("jobs"), serde_json::json!({"task": "reindex"})])
+		.await
+		.expect("queueRoundTrip");
+	assert_eq!(q_res["msg"]["name"], "jobs");
+	assert_eq!(q_res["msg"]["body"], serde_json::json!({"task": "reindex"}));
+
+	// Schedule an action 300ms in the future, then immediately sleep!
+	let sched_res: Value = handle
+		.action("scheduleNote", vec![serde_json::json!(300), serde_json::json!("from-alarm")])
+		.await
+		.expect("scheduleNote");
+	assert!(sched_res["eventId"].as_str().is_some());
+
+	// Trigger sleep (tears down actor in Isolate), wait for alarm to wake & run addNote!
 	let _: Value = handle
 		.action("triggerSleep", Vec::<Value>::new())
 		.await
 		.expect("triggerSleep");
-	tokio::time::sleep(Duration::from_millis(600)).await;
+	tokio::time::sleep(Duration::from_millis(1200)).await;
 
 	let after_wake: Value = handle
 		.action("listNotes", Vec::<Value>::new())
@@ -268,12 +310,26 @@ async fn e2e_three_way_rivet_engine_workerd_runner_depot_sqlite() {
 		.expect("listNotes after wake");
 	assert_eq!(
 		after_wake["items"],
-		serde_json::json!(["hello-depot", "from-workerd-isolate"])
+		serde_json::json!(["hello-depot", "from-workerd-isolate", "from-alarm"])
 	);
 	assert!(
 		after_wake["wakeCount"].as_i64().unwrap_or(0) >= 2,
 		"expected actor to wake again from Depot, got: {after_wake}"
 	);
+
+	// Verify Raw HTTP (onRequest) via rivetkit-client handle.fetch!
+	let http_resp = handle
+		.fetch(
+			"/ping",
+			reqwest::Method::GET,
+			reqwest::header::HeaderMap::new(),
+			None,
+		)
+		.await
+		.expect("raw HTTP fetch /ping");
+	assert_eq!(http_resp.status(), 200);
+	let ping_json: Value = http_resp.json().await.expect("parse ping json");
+	assert_eq!(ping_json["pong"], true);
 
 	// 6. Graceful drain & shutdown.
 	pool_manager.drain_all().await;

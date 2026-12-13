@@ -155,6 +155,7 @@ impl PoolManager {
 			let actor_cfg = ActorConfig {
 				has_state: true,
 				has_database: true,
+				can_hibernate_websocket: rivetkit_core::CanHibernateWebSocket::Bool(true),
 				..ActorConfig::default()
 			};
 			let factory = build_workerd_actor_factory(actor_cfg, self.bridge.clone(), target.clone());

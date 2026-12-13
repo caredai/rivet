@@ -103,14 +103,41 @@ function createBridgeClient(env, actorId, capabilityToken) {
 
 	const schedule = {
 		async after(delayMs, action, ...args) {
-			const timestampMs = Date.now() + Number(delayMs);
-			await call("/alarm", { timestamp_ms: timestampMs, action, args });
+			const res = await call("/schedule/after", {
+				delay_ms: Number(delayMs),
+				action,
+				args,
+			});
+			return res?.event_id;
 		},
 		async at(timestampMs, action, ...args) {
-			await call("/alarm", { timestamp_ms: Number(timestampMs), action, args });
+			const res = await call("/schedule/at", {
+				timestamp_ms: Number(timestampMs),
+				action,
+				args,
+			});
+			return res?.event_id;
+		},
+		async cancel(eventId) {
+			const res = await call("/schedule/cancel", { event_id: String(eventId) });
+			return Boolean(res?.cancelled);
 		},
 		async clear() {
 			await call("/alarm", { timestamp_ms: null });
+		},
+	};
+
+	const queue = {
+		async send(name, body) {
+			const res = await call("/queue/send", { name, body });
+			return res?.id;
+		},
+		async next(opts = {}) {
+			const res = await call("/queue/next", {
+				names: opts.names ?? null,
+				timeout_ms: opts.timeoutMs ?? opts.timeout ?? null,
+			});
+			return res?.message ?? null;
 		},
 	};
 
@@ -118,6 +145,7 @@ function createBridgeClient(env, actorId, capabilityToken) {
 		db,
 		kv,
 		schedule,
+		queue,
 		async sleep() {
 			await call("/sleep", {});
 		},
@@ -222,6 +250,7 @@ function buildActorContext(record, conn = null) {
 		db: record.bridge.db,
 		kv: record.bridge.kv,
 		schedule: record.bridge.schedule,
+		queue: record.bridge.queue,
 		sleep: () => record.bridge.sleep(),
 		destroy: () => record.bridge.destroy(),
 		broadcast(eventName, ...args) {
@@ -238,6 +267,7 @@ async function handleStart(env, body) {
 		is_new: isNew = false,
 		snapshot = null,
 		input = null,
+		hibernated = [],
 		capability_token: capabilityToken,
 	} = body;
 
@@ -275,6 +305,16 @@ async function handleStart(env, body) {
 		websockets: new Map(),
 	};
 	activeActors.set(actorId, record);
+
+	for (const h of hibernated) {
+		if (h && h.conn_id) {
+			const conn = buildConnObject(record, h.conn_id, h.params ?? null);
+			if (h.state !== undefined) {
+				conn.state = h.state;
+			}
+			record.conns.set(h.conn_id, conn);
+		}
+	}
 
 	const ctx = buildActorContext(record);
 	if (isNew && typeof def.onCreate === "function") {
@@ -431,6 +471,35 @@ async function handleEvict(body) {
 	return Response.json({ ok: true });
 }
 
+async function handleQueueSend(body) {
+	const { actor_id: actorId, name, body: msgBody = null, conn_id: connId = null } = body;
+	const record = activeActors.get(actorId);
+	if (!record) {
+		return Response.json({ error: `actor "${actorId}" not active` }, { status: 404 });
+	}
+	const handler = record.def.queues?.[name] ?? record.def.onQueue;
+	if (typeof handler !== "function") {
+		return Response.json({ handled: false, response: null });
+	}
+	const conn = connId ? record.conns.get(connId) ?? buildConnObject(record, connId) : null;
+	const ctx = buildActorContext(record, conn);
+	const response = await handler(ctx, { name, body: msgBody });
+	return Response.json({ handled: true, response: response ?? null });
+}
+
+async function handleRunWake(body) {
+	const { actor_id: actorId, wake_at: wakeAt, wake_revision: wakeRevision } = body;
+	const record = activeActors.get(actorId);
+	if (!record) {
+		return Response.json({ ok: true });
+	}
+	if (typeof record.def.onRunWake === "function") {
+		const ctx = buildActorContext(record);
+		await record.def.onRunWake(ctx, { wakeAt, wakeRevision });
+	}
+	return Response.json({ ok: true });
+}
+
 async function handleActorHttp(request) {
 	const actorId = request.headers.get("x-rivet-actor-id");
 	const record = activeActors.get(actorId);
@@ -443,8 +512,32 @@ async function handleActorHttp(request) {
 	if (typeof record.def.onRequest !== "function") {
 		return new Response("actor does not implement onRequest", { status: 404 });
 	}
+	const originalUri = request.headers.get("x-rivet-original-uri");
+	let userRequest = request;
+	if (originalUri) {
+		const targetUrl = originalUri.startsWith("http://") || originalUri.startsWith("https://")
+			? originalUri
+			: `http://actor.internal${originalUri.startsWith("/") ? originalUri : `/${originalUri}`}`;
+		const headers = new Headers(request.headers);
+		for (const internalHeader of [
+			"x-rivet-cache-key",
+			"x-rivet-bundle-sha",
+			"x-rivet-pool-token",
+			"x-rivet-namespace",
+			"x-rivet-pool",
+			"x-rivet-actor-id",
+			"x-rivet-original-uri",
+		]) {
+			headers.delete(internalHeader);
+		}
+		const init = { method: request.method, headers };
+		if (request.method !== "GET" && request.method !== "HEAD") {
+			init.body = request.body;
+		}
+		userRequest = new Request(targetUrl, init);
+	}
 	const ctx = buildActorContext(record);
-	return record.def.onRequest(ctx, request);
+	return record.def.onRequest(ctx, userRequest);
 }
 
 export default {
@@ -474,6 +567,10 @@ export default {
 					return await handleCleanup(await request.json());
 				case "/internal/actor/evict":
 					return await handleEvict(await request.json());
+				case "/internal/actor/queue-send":
+					return await handleQueueSend(await request.json());
+				case "/internal/actor/run-wake":
+					return await handleRunWake(await request.json());
 				case "/internal/actor/http":
 					return await handleActorHttp(request);
 				default:

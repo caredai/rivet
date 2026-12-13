@@ -170,6 +170,11 @@ pub fn bridge_router(state: BridgeState) -> Router {
 		.route("/bridge/actor/{actor_id}/kv/delete", post(handle_kv_delete))
 		.route("/bridge/actor/{actor_id}/kv/list", post(handle_kv_list))
 		.route("/bridge/actor/{actor_id}/alarm", post(handle_set_alarm))
+		.route("/bridge/actor/{actor_id}/schedule/after", post(handle_schedule_after))
+		.route("/bridge/actor/{actor_id}/schedule/at", post(handle_schedule_at))
+		.route("/bridge/actor/{actor_id}/schedule/cancel", post(handle_schedule_cancel))
+		.route("/bridge/actor/{actor_id}/queue/send", post(handle_queue_send))
+		.route("/bridge/actor/{actor_id}/queue/next", post(handle_queue_next))
 		.route("/bridge/actor/{actor_id}/sleep", post(handle_sleep))
 		.route("/bridge/actor/{actor_id}/destroy", post(handle_destroy))
 		.route("/bridge/actor/{actor_id}/broadcast", post(handle_broadcast))
@@ -560,6 +565,156 @@ async fn handle_set_alarm(
 	};
 	match ctx.set_alarm(req.timestamp_ms) {
 		Ok(()) => StatusCode::NO_CONTENT.into_response(),
+		Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+	}
+}
+
+#[derive(Deserialize)]
+struct ScheduleAfterRequest {
+	delay_ms: u64,
+	action: String,
+	#[serde(default)]
+	args: serde_json::Value,
+}
+
+async fn handle_schedule_after(
+	State(state): State<BridgeState>,
+	Path(actor_id): Path<String>,
+	headers: HeaderMap,
+	Json(req): Json<ScheduleAfterRequest>,
+) -> Response {
+	let ctx = match state.authorize_actor(&actor_id, &headers) {
+		Ok(ctx) => ctx,
+		Err(resp) => return resp,
+	};
+	let mut cbor_args = Vec::new();
+	if let Err(err) = ciborium::into_writer(&req.args, &mut cbor_args) {
+		return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+	}
+	match ctx
+		.after(std::time::Duration::from_millis(req.delay_ms), &req.action, &cbor_args)
+		.await
+	{
+		Ok(event_id) => Json(serde_json::json!({ "event_id": event_id })).into_response(),
+		Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+	}
+}
+
+#[derive(Deserialize)]
+struct ScheduleAtRequest {
+	timestamp_ms: i64,
+	action: String,
+	#[serde(default)]
+	args: serde_json::Value,
+}
+
+async fn handle_schedule_at(
+	State(state): State<BridgeState>,
+	Path(actor_id): Path<String>,
+	headers: HeaderMap,
+	Json(req): Json<ScheduleAtRequest>,
+) -> Response {
+	let ctx = match state.authorize_actor(&actor_id, &headers) {
+		Ok(ctx) => ctx,
+		Err(resp) => return resp,
+	};
+	let mut cbor_args = Vec::new();
+	if let Err(err) = ciborium::into_writer(&req.args, &mut cbor_args) {
+		return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+	}
+	match ctx.at(req.timestamp_ms, &req.action, &cbor_args).await {
+		Ok(event_id) => Json(serde_json::json!({ "event_id": event_id })).into_response(),
+		Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+	}
+}
+
+#[derive(Deserialize)]
+struct ScheduleCancelRequest {
+	event_id: String,
+}
+
+async fn handle_schedule_cancel(
+	State(state): State<BridgeState>,
+	Path(actor_id): Path<String>,
+	headers: HeaderMap,
+	Json(req): Json<ScheduleCancelRequest>,
+) -> Response {
+	let ctx = match state.authorize_actor(&actor_id, &headers) {
+		Ok(ctx) => ctx,
+		Err(resp) => return resp,
+	};
+	match ctx.cancel_schedule(&req.event_id).await {
+		Ok(cancelled) => Json(serde_json::json!({ "cancelled": cancelled })).into_response(),
+		Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+	}
+}
+
+#[derive(Deserialize)]
+struct QueueSendBridgeRequest {
+	name: String,
+	#[serde(default)]
+	body: serde_json::Value,
+}
+
+async fn handle_queue_send(
+	State(state): State<BridgeState>,
+	Path(actor_id): Path<String>,
+	headers: HeaderMap,
+	Json(req): Json<QueueSendBridgeRequest>,
+) -> Response {
+	let ctx = match state.authorize_actor(&actor_id, &headers) {
+		Ok(ctx) => ctx,
+		Err(resp) => return resp,
+	};
+	let mut cbor_body = Vec::new();
+	if let Err(err) = ciborium::into_writer(&req.body, &mut cbor_body) {
+		return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+	}
+	match ctx.queue().send(&req.name, &cbor_body).await {
+		Ok(msg) => Json(serde_json::json!({ "id": msg.id })).into_response(),
+		Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+	}
+}
+
+#[derive(Deserialize)]
+struct QueueNextBridgeRequest {
+	#[serde(default)]
+	names: Option<Vec<String>>,
+	#[serde(default)]
+	timeout_ms: Option<u64>,
+}
+
+async fn handle_queue_next(
+	State(state): State<BridgeState>,
+	Path(actor_id): Path<String>,
+	headers: HeaderMap,
+	Json(req): Json<QueueNextBridgeRequest>,
+) -> Response {
+	let ctx = match state.authorize_actor(&actor_id, &headers) {
+		Ok(ctx) => ctx,
+		Err(resp) => return resp,
+	};
+	let opts = rivetkit_core::QueueNextOpts {
+		names: req.names,
+		timeout: req.timeout_ms.map(std::time::Duration::from_millis),
+		signal: None,
+		completable: false,
+	};
+	match ctx.queue().next(opts).await {
+		Ok(Some(msg)) => {
+			let body: serde_json::Value = ciborium::from_reader(std::io::Cursor::new(&msg.body))
+				.or_else(|_| serde_json::from_slice(&msg.body))
+				.unwrap_or(serde_json::Value::Null);
+			Json(serde_json::json!({
+				"message": {
+					"id": msg.id,
+					"name": msg.name,
+					"body": body,
+				}
+			}))
+			.into_response()
+		}
+		Ok(None) => Json(serde_json::json!({ "message": null })).into_response(),
 		Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
 	}
 }

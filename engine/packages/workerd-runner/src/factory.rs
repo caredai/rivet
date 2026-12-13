@@ -131,6 +131,18 @@ async fn run_actor_loop(
 		.filter(|b| !b.is_empty())
 		.map(cbor_decode_json);
 
+	let mut hibernated_json = Vec::with_capacity(start.hibernated.len());
+	for (conn, conn_state_bytes) in &start.hibernated {
+		let conn_id = conn.id().to_owned();
+		let _ = entry.connections.remove_sync(&conn_id);
+		let _ = entry.connections.insert_sync(conn_id.clone(), conn.clone());
+		hibernated_json.push(serde_json::json!({
+			"conn_id": conn_id,
+			"params": cbor_decode_json(&conn.params()),
+			"state": if conn_state_bytes.is_empty() { Value::Null } else { cbor_decode_json(conn_state_bytes) },
+		}));
+	}
+
 	let start_payload = serde_json::json!({
 		"actor_id": actor_id,
 		"actor_name": actor_name,
@@ -138,6 +150,7 @@ async fn run_actor_loop(
 		"is_new": start.is_new,
 		"snapshot": snapshot_json,
 		"input": input_json,
+		"hibernated": hibernated_json,
 		"capability_token": capability_token,
 	});
 
@@ -364,15 +377,67 @@ async fn run_actor_loop(
 				reply.send(outcome);
 			}
 			ActorEvent::SubscribeRequest { reply, .. }
-			| ActorEvent::DisconnectConn { reply, .. }
-			| ActorEvent::RunWake { reply, .. } => {
+			| ActorEvent::DisconnectConn { reply, .. } => {
 				reply.send(Ok(()));
 			}
-			ActorEvent::QueueSend { reply, .. } => {
-				reply.send(Ok(rivetkit_core::QueueSendResult {
-					status: rivetkit_core::QueueSendStatus::Completed,
-					response: None,
-				}));
+			ActorEvent::RunWake {
+				wake_at,
+				wake_revision,
+				reply,
+			} => {
+				let payload = serde_json::json!({
+					"actor_id": actor_id,
+					"wake_at": wake_at,
+					"wake_revision": wake_revision,
+				});
+				let outcome = target
+					.post_json("/internal/actor/run-wake", &payload)
+					.await
+					.map(|_| ());
+				reply.send(outcome);
+			}
+			ActorEvent::QueueSend {
+				name,
+				body,
+				conn,
+				reply,
+				..
+			} => {
+				let body_json = cbor_decode_json(&body);
+				let payload = serde_json::json!({
+					"actor_id": actor_id,
+					"name": name,
+					"body": body_json,
+					"conn_id": conn.id(),
+				});
+				let outcome = match target.post_json("/internal/actor/queue-send", &payload).await {
+					Ok(v) => {
+						let handled = v.get("handled").and_then(|b| b.as_bool()).unwrap_or(false);
+						if handled {
+							let response = v
+								.get("response")
+								.filter(|r| !r.is_null())
+								.map(cbor_encode_json)
+								.transpose();
+							response.map(|resp| rivetkit_core::QueueSendResult {
+								status: rivetkit_core::QueueSendStatus::Completed,
+								response: resp,
+							})
+						} else {
+							start
+								.ctx
+								.queue()
+								.send(&name, &body)
+								.await
+								.map(|_| rivetkit_core::QueueSendResult {
+									status: rivetkit_core::QueueSendStatus::Completed,
+									response: None,
+								})
+						}
+					}
+					Err(err) => Err(err),
+				};
+				reply.send(outcome);
 			}
 			ActorEvent::WorkflowHistoryRequested { reply }
 			| ActorEvent::WorkflowReplayRequested { reply, .. } => {
