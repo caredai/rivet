@@ -9,7 +9,7 @@ use rivet_workerd_runner::bridge::{
 	BridgeState, HEADER_NAMESPACE, HEADER_POOL, HEADER_POOL_TOKEN, bridge_router,
 };
 use rivet_workerd_runner::bundle::{BundleModule, BundleStore, ModuleKind, ReleaseBundle};
-use rivet_workerd_runner::supervisor::WorkerdSupervisor;
+use rivet_workerd_runner::supervisor::{WorkerdShardPool, WorkerdSupervisor};
 use serde_json::Value;
 use tokio::net::TcpListener;
 
@@ -419,5 +419,128 @@ export const actors = {{
 	assert_eq!(spoof.status(), reqwest::StatusCode::FORBIDDEN);
 
 	supervisor.shutdown().await;
+	bridge_task.abort();
+}
+
+#[tokio::test]
+async fn e2e_real_workerd_isolate_global_outbound_blocks_ssrf() {
+	let Some(workerd_bin) = find_workerd_binary() else {
+		eprintln!("skipping e2e_real_workerd_isolate_global_outbound_blocks_ssrf: workerd binary not built yet");
+		return;
+	};
+
+	let mut modules = BTreeMap::new();
+	modules.insert(
+		"index.mjs".to_owned(),
+		BundleModule {
+			kind: ModuleKind::Js,
+			content: r#"
+export const actors = {
+  fetcher: {
+    state: {},
+    actions: {
+      async tryMetadata() {
+        const resp = await fetch("http://169.254.169.254/latest/meta-data/");
+        return { status: resp.status, body: await resp.text() };
+      },
+    },
+  },
+};
+"#
+			.to_owned(),
+		},
+	);
+	let bundle = ReleaseBundle {
+		main_module: "index.mjs".to_owned(),
+		compatibility_date: "2026-12-11".to_owned(),
+		compatibility_flags: vec![],
+		actors: vec!["fetcher".to_owned()],
+		env: BTreeMap::new(),
+		modules,
+	};
+
+	let store = Arc::new(BundleStore::new());
+	let sha = store.put(bundle).unwrap();
+	let bridge = BridgeState::new(store);
+	bridge.register_pool_token("ns-ssrf", "pool-ssrf", "tok-ssrf".to_owned());
+
+	let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let bridge_addr = bridge_listener.local_addr().unwrap();
+	let bridge_task = tokio::spawn(async move {
+		let _ = axum::serve(bridge_listener, bridge_router(bridge)).await;
+	});
+
+	let shard_pool = WorkerdShardPool::spawn(&workerd_bin, "127.0.0.1:0".parse().unwrap(), 2, bridge_addr)
+		.await
+		.expect("spawn 2-shard workerd pool");
+	let urls = shard_pool.base_urls();
+	assert_eq!(urls.len(), 2);
+
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+	// Verify both shards become healthy
+	for base in &urls {
+		let mut ok = false;
+		for _ in 0..50 {
+			if let Ok(r) = client.get(format!("{base}/health")).send().await {
+				if r.status().is_success() {
+					ok = true;
+					break;
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+		assert!(ok, "workerd shard {base} did not become ready");
+	}
+
+	let base = &urls[0];
+	let cache_key = format!("ns-ssrf:pool-ssrf:{sha}");
+
+	let start = client
+		.post(format!("{base}/internal/actor/start"))
+		.header("x-rivet-cache-key", &cache_key)
+		.header("x-rivet-bundle-sha", &sha)
+		.header(HEADER_POOL_TOKEN, "tok-ssrf")
+		.header(HEADER_NAMESPACE, "ns-ssrf")
+		.header(HEADER_POOL, "pool-ssrf")
+		.json(&serde_json::json!({
+			"actor_id": "ssrf-1",
+			"actor_name": "fetcher",
+			"is_new": true,
+			"capability_token": "cap-ssrf-1"
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert!(start.status().is_success());
+
+	let res: Value = client
+		.post(format!("{base}/internal/actor/action"))
+		.header("x-rivet-cache-key", &cache_key)
+		.header("x-rivet-bundle-sha", &sha)
+		.header(HEADER_POOL_TOKEN, "tok-ssrf")
+		.header(HEADER_NAMESPACE, "ns-ssrf")
+		.header(HEADER_POOL, "pool-ssrf")
+		.json(&serde_json::json!({
+			"actor_id": "ssrf-1",
+			"name": "tryMetadata",
+			"args": []
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+
+	assert_eq!(res["result"]["status"], 403);
+	assert!(
+		res["result"]["body"]
+			.as_str()
+			.unwrap_or("")
+			.contains("outbound blocked")
+	);
+
+	shard_pool.shutdown().await;
 	bridge_task.abort();
 }

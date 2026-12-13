@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use axum::{
@@ -69,7 +72,7 @@ struct RunningPool {
 #[derive(Clone)]
 pub struct PoolManager {
 	bridge: BridgeState,
-	workerd_base_url: String,
+	workerd_base_urls: Vec<String>,
 	/// Direct loopback client (never uses HTTP_PROXY) for local `workerd` IPC.
 	ipc_client: reqwest::Client,
 	/// External HTTP client for fetching S3/HTTP release bundles.
@@ -79,17 +82,34 @@ pub struct PoolManager {
 
 impl PoolManager {
 	pub fn new(bridge: BridgeState, workerd_base_url: String) -> Self {
+		Self::with_shards(bridge, vec![workerd_base_url], Duration::from_secs(30))
+	}
+
+	pub fn with_shards(
+		bridge: BridgeState,
+		workerd_base_urls: Vec<String>,
+		request_timeout: Duration,
+	) -> Self {
 		let ipc_client = reqwest::Client::builder()
 			.no_proxy()
+			.timeout(request_timeout)
 			.build()
 			.unwrap_or_else(|_| reqwest::Client::new());
 		Self {
 			bridge,
-			workerd_base_url,
+			workerd_base_urls,
 			ipc_client,
 			http_client: reqwest::Client::new(),
 			pools: Arc::new(Mutex::new(BTreeMap::new())),
 		}
+	}
+
+	fn select_workerd_url(&self, namespace: &str, pool_name: &str) -> String {
+		let mut hasher = DefaultHasher::new();
+		namespace.hash(&mut hasher);
+		pool_name.hash(&mut hasher);
+		let idx = (hasher.finish() as usize) % self.workerd_base_urls.len().max(1);
+		self.workerd_base_urls[idx].clone()
 	}
 
 	pub async fn attach_pool(&self, req: AttachPoolRequest) -> Result<PoolSummary> {
@@ -122,7 +142,7 @@ impl PoolManager {
 			.register_pool_token(&req.namespace, &req.pool_name, pool_token.clone());
 
 		let target = WorkerdDispatchTarget {
-			workerd_base_url: self.workerd_base_url.clone(),
+			workerd_base_url: self.select_workerd_url(&req.namespace, &req.pool_name),
 			namespace: req.namespace.clone(),
 			pool: req.pool_name.clone(),
 			bundle_sha: bundle_sha.clone(),

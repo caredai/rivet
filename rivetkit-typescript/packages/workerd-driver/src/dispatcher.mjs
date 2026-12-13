@@ -4,7 +4,12 @@
 // rivet-workerd-host, dynamically loads or reuses a per-(namespace, pool,
 // release) V8 Isolate via workerd's `workerLoader` binding (`env.LOADER`),
 // and forwards the request into that Isolate's injected actor shim.
+//
+// Also exports `OutboundProxy` (`WorkerEntrypoint`), bound as each Dynamic
+// Worker's `globalOutbound` so all tenant `fetch()` calls pass through
+// `HOST_BRIDGE /bridge/outbound` for DNS + IP SSRF filtering.
 
+import { WorkerEntrypoint } from "cloudflare:workers";
 import actorShimSource from "./actor-shim.mjs";
 
 const HEADER_CACHE_KEY = "x-rivet-cache-key";
@@ -13,8 +18,74 @@ const HEADER_POOL_TOKEN = "x-rivet-pool-token";
 const HEADER_NAMESPACE = "x-rivet-namespace";
 const HEADER_POOL = "x-rivet-pool";
 
+function bytesToBase64(bytes) {
+	let binary = "";
+	for (let i = 0; i < bytes.length; i++) {
+		binary += String.fromCharCode(bytes[i]);
+	}
+	return btoa(binary);
+}
+
+function base64ToBytes(b64) {
+	const binary = atob(b64);
+	const out = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) {
+		out[i] = binary.charCodeAt(i);
+	}
+	return out;
+}
+
+export class OutboundProxy extends WorkerEntrypoint {
+	async fetch(request) {
+		const headers = {};
+		for (const [k, v] of request.headers.entries()) {
+			headers[k] = v;
+		}
+
+		let bodyBase64 = null;
+		if (request.method !== "GET" && request.method !== "HEAD" && request.body) {
+			const buf = new Uint8Array(await request.arrayBuffer());
+			if (buf.byteLength > 0) {
+				bodyBase64 = bytesToBase64(buf);
+			}
+		}
+
+		const props = this.ctx.props || {};
+		const resp = await this.env.HOST_BRIDGE.fetch(
+			"http://host-bridge/bridge/outbound",
+			{
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-rivet-namespace": props.namespace ?? "",
+					"x-rivet-pool": props.pool ?? "",
+					"x-rivet-pool-token": props.poolToken ?? "",
+				},
+				body: JSON.stringify({
+					url: request.url,
+					method: request.method,
+					headers,
+					body_base64: bodyBase64,
+				}),
+			},
+		);
+
+		if (!resp.ok) {
+			const detail = await resp.text();
+			return new Response(`outbound blocked: ${detail}`, { status: resp.status });
+		}
+
+		const data = await resp.json();
+		const bodyBytes = data.body_base64 ? base64ToBytes(data.body_base64) : null;
+		return new Response(bodyBytes, {
+			status: data.status,
+			headers: data.headers || {},
+		});
+	}
+}
+
 export default {
-	async fetch(request, env) {
+	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
 		if (url.pathname === "/health") {
 			return new Response("ok", { status: 200 });
@@ -75,7 +146,14 @@ export default {
 
 			const compatibilityFlags = Array.isArray(bundle.compatibility_flags)
 				? bundle.compatibility_flags
-				: ["nodejs_compat"];
+				: [];
+
+			const globalOutbound =
+				ctx?.exports?.OutboundProxy
+					? ctx.exports.OutboundProxy({
+							props: { namespace, pool, poolToken },
+						})
+					: null;
 
 			return {
 				compatibilityDate: bundle.compatibility_date || "2026-12-11",
@@ -90,9 +168,7 @@ export default {
 					RIVET_BUNDLE_SHA: bundleSha,
 					...(bundle.env || {}),
 				},
-				// Block raw outbound network access by default; outbound fetches
-				// route through HOST_BRIDGE's SSRF-filtered egress proxy if enabled.
-				globalOutbound: env.OUTBOUND_PROXY ?? null,
+				globalOutbound,
 			};
 		});
 

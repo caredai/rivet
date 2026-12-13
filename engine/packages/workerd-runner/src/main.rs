@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -10,7 +11,7 @@ use rivet_workerd_runner::{
 	bundle::{BundleStore, ReleaseBundle},
 	config::RunnerCli,
 	pool_manager::{AttachPoolRequest, PoolManager, control_router},
-	supervisor::WorkerdSupervisor,
+	supervisor::WorkerdShardPool,
 };
 
 #[tokio::main]
@@ -39,21 +40,28 @@ async fn main() -> Result<()> {
 		}
 	});
 
-	// 2. Spawn unmodified `workerd` process (unless `--no-spawn-workerd`).
-	let supervisor = if cli.no_spawn_workerd {
+	// 2. Spawn unmodified `workerd` process shard pool (unless `--no-spawn-workerd`).
+	let (shard_pool, workerd_base_urls) = if cli.no_spawn_workerd {
 		tracing::info!("skipping workerd spawn (--no-spawn-workerd)");
-		None
+		(None, vec![format!("http://{}", cli.workerd_ipc_addr)])
 	} else {
-		Some(WorkerdSupervisor::spawn(
+		let pool = WorkerdShardPool::spawn(
 			&cli.workerd_bin,
 			cli.workerd_ipc_addr,
+			cli.workerd_shards,
 			bridge_addr,
-		)?)
+		)
+		.await?;
+		let urls = pool.base_urls();
+		(Some(pool), urls)
 	};
 
 	// 3. Start Control API & PoolManager.
-	let workerd_base_url = format!("http://{}", cli.workerd_ipc_addr);
-	let pool_manager = PoolManager::new(bridge_state, workerd_base_url);
+	let pool_manager = PoolManager::with_shards(
+		bridge_state,
+		workerd_base_urls,
+		Duration::from_millis(cli.request_timeout_ms),
+	);
 
 	if let (Some(endpoint), Some(bundle_dir)) = (cli.endpoint.clone(), cli.bundle_dir.clone()) {
 		let bundle = ReleaseBundle::from_dir(&bundle_dir)?;
@@ -96,8 +104,8 @@ async fn main() -> Result<()> {
 	tracing::info!("shutdown signal received, draining pools");
 
 	pool_manager.drain_all().await;
-	if let Some(sup) = supervisor {
-		sup.shutdown().await;
+	if let Some(pool) = shard_pool {
+		pool.shutdown().await;
 	}
 	control_task.abort();
 	bridge_task.abort();

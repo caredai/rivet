@@ -19,9 +19,17 @@ pub struct RunnerCli {
 	#[arg(long, env = "RIVET_WORKERD_BRIDGE_ADDR", default_value = "127.0.0.1:0")]
 	pub bridge_addr: SocketAddr,
 
-	/// Local address where `workerd` listens for Dispatcher IPC requests.
+	/// Local address where `workerd` listens for Dispatcher IPC requests (first shard).
 	#[arg(long, env = "RIVET_WORKERD_IPC_ADDR", default_value = "127.0.0.1:6482")]
 	pub workerd_ipc_addr: SocketAddr,
+
+	/// Number of independent `workerd` child processes to shard pools across (default: 1).
+	#[arg(long, env = "RIVET_WORKERD_SHARDS", default_value_t = 1)]
+	pub workerd_shards: usize,
+
+	/// Per-request IPC dispatch timeout in milliseconds for isolate calls.
+	#[arg(long, env = "RIVET_WORKERD_REQUEST_TIMEOUT_MS", default_value_t = 30_000)]
+	pub request_timeout_ms: u64,
 
 	/// Skip spawning the `workerd` child process (useful when an external `workerd` is already running).
 	#[arg(long, env = "RIVET_WORKERD_NO_SPAWN", default_value_t = false)]

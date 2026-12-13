@@ -1,9 +1,13 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 const DISPATCHER_MJS: &str =
 	include_str!("../../../../rivetkit-typescript/packages/workerd-driver/src/dispatcher.mjs");
@@ -93,6 +97,100 @@ impl WorkerdSupervisor {
 	pub async fn shutdown(mut self) {
 		let _ = self.child.start_kill();
 		let _ = self.child.wait().await;
+	}
+}
+
+/// Manages `N` sharded `workerd` child processes with automatic restart on unexpected exit.
+pub struct WorkerdShardPool {
+	addrs: Vec<SocketAddr>,
+	cancel: CancellationToken,
+	tasks: Vec<JoinHandle<()>>,
+}
+
+impl WorkerdShardPool {
+	pub async fn spawn(
+		workerd_bin: &Path,
+		first_ipc_addr: SocketAddr,
+		shards: usize,
+		bridge_addr: SocketAddr,
+	) -> Result<Self> {
+		if shards == 0 {
+			bail!("workerd_shards must be >= 1");
+		}
+
+		let mut addrs = Vec::with_capacity(shards);
+		for i in 0..shards {
+			let addr = if i == 0 && first_ipc_addr.port() != 0 {
+				first_ipc_addr
+			} else {
+				let probe = TcpListener::bind("127.0.0.1:0").await?;
+				probe.local_addr()?
+			};
+			addrs.push(addr);
+		}
+
+		let cancel = CancellationToken::new();
+		let mut tasks = Vec::with_capacity(shards);
+
+		for (shard_idx, ipc_addr) in addrs.iter().copied().enumerate() {
+			let bin = workerd_bin.to_path_buf();
+			let shard_cancel = cancel.clone();
+
+			let mut initial = Some(WorkerdSupervisor::spawn(&bin, ipc_addr, bridge_addr)?);
+			let task = tokio::spawn(async move {
+				let mut backoff = Duration::from_millis(200);
+				loop {
+					let mut sup = match initial.take() {
+						Some(s) => s,
+						None => match WorkerdSupervisor::spawn(&bin, ipc_addr, bridge_addr) {
+							Ok(s) => s,
+							Err(err) => {
+								tracing::error!(shard = shard_idx, ?err, "failed to respawn workerd shard");
+								tokio::select! {
+									_ = shard_cancel.cancelled() => return,
+									_ = tokio::time::sleep(backoff) => {}
+								}
+								backoff = (backoff * 2).min(Duration::from_secs(2));
+								continue;
+							}
+						},
+					};
+
+					tokio::select! {
+						_ = shard_cancel.cancelled() => {
+							sup.shutdown().await;
+							return;
+						}
+						status = sup.child.wait() => {
+							tracing::warn!(shard = shard_idx, %ipc_addr, ?status, "workerd shard exited unexpectedly; restarting");
+							tokio::select! {
+								_ = shard_cancel.cancelled() => return,
+								_ = tokio::time::sleep(backoff) => {}
+							}
+							backoff = (backoff * 2).min(Duration::from_secs(2));
+						}
+					}
+				}
+			});
+			tasks.push(task);
+		}
+
+		Ok(Self {
+			addrs,
+			cancel,
+			tasks,
+		})
+	}
+
+	pub fn base_urls(&self) -> Vec<String> {
+		self.addrs.iter().map(|a| format!("http://{a}")).collect()
+	}
+
+	pub async fn shutdown(self) {
+		self.cancel.cancel();
+		for t in self.tasks {
+			let _ = t.await;
+		}
 	}
 }
 
