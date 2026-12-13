@@ -51,7 +51,7 @@ fn default_main_module() -> String {
 }
 
 fn default_compatibility_date() -> String {
-	"2026-12-11".to_owned()
+	"2026-12-10".to_owned()
 }
 
 fn default_compatibility_flags() -> Vec<String> {
@@ -291,7 +291,7 @@ mod tests {
 		);
 		let bundle = ReleaseBundle {
 			main_module: "index.mjs".to_owned(),
-			compatibility_date: "2026-12-11".to_owned(),
+			compatibility_date: "2026-12-10".to_owned(),
 			compatibility_flags: vec!["nodejs_compat".to_owned()],
 			actors: vec!["counter".to_owned()],
 			env: BTreeMap::new(),
@@ -317,7 +317,7 @@ mod tests {
 			);
 			ReleaseBundle {
 				main_module: "index.mjs".to_owned(),
-				compatibility_date: "2026-12-11".to_owned(),
+				compatibility_date: "2026-12-10".to_owned(),
 				compatibility_flags: vec![],
 				actors: vec!["a".to_owned()],
 				env: BTreeMap::new(),

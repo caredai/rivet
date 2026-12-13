@@ -25,7 +25,7 @@ on:
         default: true
 
 env:
-  WORKERD_VERSION: v1.20261211.1
+  WORKERD_VERSION: v1.20261210.1
 
 jobs:
   test:

@@ -30,7 +30,7 @@ RUN \
 FROM debian:bookworm-slim AS workerd-fetch
 
 ARG TARGETARCH
-ARG WORKERD_VERSION=v1.20261211.1
+ARG WORKERD_VERSION=v1.20261210.1
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl gzip && \

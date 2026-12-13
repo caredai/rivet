@@ -156,7 +156,7 @@ export default {
 					: null;
 
 			return {
-				compatibilityDate: bundle.compatibility_date || "2026-12-11",
+				compatibilityDate: bundle.compatibility_date || "2026-12-10",
 				compatibilityFlags,
 				mainModule: "__rivet_actor_shim.mjs",
 				modules,

@@ -44,7 +44,7 @@ export const actors = {
 
 	ReleaseBundle {
 		main_module: "index.mjs".to_owned(),
-		compatibility_date: "2026-12-11".to_owned(),
+		compatibility_date: "2026-12-10".to_owned(),
 		compatibility_flags: vec!["nodejs_compat".to_owned()],
 		actors: vec!["counter".to_owned()],
 		env: BTreeMap::new(),
@@ -309,7 +309,7 @@ export const actors = {{
 		);
 		ReleaseBundle {
 			main_module: "index.mjs".to_owned(),
-			compatibility_date: "2026-12-11".to_owned(),
+			compatibility_date: "2026-12-10".to_owned(),
 			compatibility_flags: vec![],
 			actors: vec!["greeter".to_owned()],
 			env: BTreeMap::new(),
@@ -452,7 +452,7 @@ export const actors = {
 	);
 	let bundle = ReleaseBundle {
 		main_module: "index.mjs".to_owned(),
-		compatibility_date: "2026-12-11".to_owned(),
+		compatibility_date: "2026-12-10".to_owned(),
 		compatibility_flags: vec![],
 		actors: vec!["fetcher".to_owned()],
 		env: BTreeMap::new(),
@@ -588,7 +588,7 @@ export const actors = {
 	);
 	let bundle = ReleaseBundle {
 		main_module: "index.mjs".to_owned(),
-		compatibility_date: "2026-12-11".to_owned(),
+		compatibility_date: "2026-12-10".to_owned(),
 		compatibility_flags: vec![],
 		actors: vec!["chat".to_owned()],
 		env: BTreeMap::new(),
@@ -827,7 +827,7 @@ export const actors = {
 	);
 	let bundle = ReleaseBundle {
 		main_module: "index.mjs".to_owned(),
-		compatibility_date: "2026-12-11".to_owned(),
+		compatibility_date: "2026-12-10".to_owned(),
 		compatibility_flags: vec![],
 		actors: vec!["udsEcho".to_owned()],
 		env: BTreeMap::new(),
@@ -929,7 +929,7 @@ async fn e2e_real_workerd_noisy_neighbor_isolation_and_metrics() {
 		);
 		ReleaseBundle {
 			main_module: "index.mjs".to_owned(),
-			compatibility_date: "2026-12-11".to_owned(),
+			compatibility_date: "2026-12-10".to_owned(),
 			compatibility_flags: vec![],
 			actors: vec![actor_name.to_owned()],
 			env: BTreeMap::new(),
@@ -1133,7 +1133,7 @@ async fn e2e_real_workerd_100_pools_density_and_cold_start_p99() {
 		);
 		let bundle = ReleaseBundle {
 			main_module: "index.mjs".to_owned(),
-			compatibility_date: "2026-12-11".to_owned(),
+			compatibility_date: "2026-12-10".to_owned(),
 			compatibility_flags: vec![],
 			actors: vec!["tenant".to_owned()],
 			env: BTreeMap::new(),

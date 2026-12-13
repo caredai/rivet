@@ -53,7 +53,7 @@ const config :Workerd.Config = (
           (name = "dispatcher.mjs", esModule = embed "dispatcher.mjs"),
           (name = "actor-shim.mjs", text = embed "actor-shim.mjs"),
         ],
-        compatibilityDate = "2026-12-11",
+        compatibilityDate = "2026-12-10",
         bindings = [
           (name = "LOADER", workerLoader = (id = "rivet-actors")),
           (name = "HOST_BRIDGE", service = "host-bridge"),

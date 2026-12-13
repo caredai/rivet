@@ -107,7 +107,7 @@ export const actors = {
 
 	ReleaseBundle {
 		main_module: "index.mjs".to_owned(),
-		compatibility_date: "2026-12-11".to_owned(),
+		compatibility_date: "2026-12-10".to_owned(),
 		compatibility_flags: vec![],
 		actors: vec!["notes".to_owned()],
 		env: BTreeMap::new(),
