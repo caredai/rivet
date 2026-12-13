@@ -49,6 +49,7 @@ members = [
   "engine/packages/runtime",
   "engine/packages/service-manager",
   "engine/packages/telemetry",
+  "engine/packages/workerd-runner",
 #   "engine/packages/tracing-utils",
 #   "engine/packages/universalpubsub",
 #   "engine/packages/util",

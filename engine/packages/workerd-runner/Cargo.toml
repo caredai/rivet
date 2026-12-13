@@ -1,0 +1,39 @@
+[package]
+name = "rivet-workerd-runner"
+publish = false
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rivet-workerd-runner"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap = { workspace = true, features = ["derive", "env"] }
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rivetkit-core = { path = "../../../rivetkit-rust/packages/rivetkit-core", features = ["native-runtime", "sqlite-local"] }
+scc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "process", "fs", "net", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+url.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
