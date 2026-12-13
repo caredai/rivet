@@ -11,13 +11,25 @@ pub struct RunnerCli {
 	#[arg(long, env = "RIVET_WORKERD_BIN", default_value = "workerd")]
 	pub workerd_bin: PathBuf,
 
-	/// Control API listen address (`/health`, `/pools`, `/pools/attach`, `/pools/detach`).
+	/// Control API listen address (`/health`, `/metrics`, `/pools`, `/pools/attach`, `/pools/detach`).
 	#[arg(long, env = "RIVET_WORKERD_CONTROL_ADDR", default_value = "127.0.0.1:6480")]
 	pub control_addr: SocketAddr,
 
-	/// Local HOST_BRIDGE listen address used by `workerd` isolates to call into `sqlite-embedded` and bundle storage.
+	/// Optional Bearer token required for `/pools*` control API endpoints.
+	#[arg(long, env = "RIVET_WORKERD_CONTROL_TOKEN")]
+	pub control_token: Option<String>,
+
+	/// Local HOST_BRIDGE TCP listen address (used when `--bridge-uds` is not set).
 	#[arg(long, env = "RIVET_WORKERD_BRIDGE_ADDR", default_value = "127.0.0.1:0")]
 	pub bridge_addr: SocketAddr,
+
+	/// Optional Unix Domain Socket path for HOST_BRIDGE (preferred over TCP on Linux/macOS).
+	#[arg(long, env = "RIVET_WORKERD_BRIDGE_UDS")]
+	pub bridge_uds: Option<PathBuf>,
+
+	/// Maximum number of release bundles kept in the in-memory LRU cache.
+	#[arg(long, env = "RIVET_WORKERD_MAX_CACHED_BUNDLES", default_value_t = 512)]
+	pub max_cached_bundles: usize,
 
 	/// Local address where `workerd` listens for Dispatcher IPC requests (first shard).
 	#[arg(long, env = "RIVET_WORKERD_IPC_ADDR", default_value = "127.0.0.1:6482")]

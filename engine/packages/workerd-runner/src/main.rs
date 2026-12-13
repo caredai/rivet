@@ -10,8 +10,8 @@ use rivet_workerd_runner::{
 	bridge::{BridgeState, bridge_router},
 	bundle::{BundleStore, ReleaseBundle},
 	config::RunnerCli,
-	pool_manager::{AttachPoolRequest, PoolManager, control_router},
-	supervisor::WorkerdShardPool,
+	pool_manager::{AttachPoolRequest, PoolManager, control_router_with_auth},
+	supervisor::{BridgeEndpoint, WorkerdShardPool},
 };
 
 #[tokio::main]
@@ -24,32 +24,56 @@ async fn main() -> Result<()> {
 
 	let cli = RunnerCli::parse();
 
-	// 1. Start local HOST_BRIDGE server for workerd isolates.
-	let bundles = Arc::new(BundleStore::new());
+	// 1. Start local HOST_BRIDGE server (Unix Domain Socket if configured, else loopback TCP).
+	let bundles = Arc::new(BundleStore::with_capacity(cli.max_cached_bundles));
 	let bridge_state = BridgeState::new(bundles);
-	let bridge_listener = TcpListener::bind(cli.bridge_addr)
-		.await
-		.with_context(|| format!("bind HOST_BRIDGE on {}", cli.bridge_addr))?;
-	let bridge_addr = bridge_listener.local_addr()?;
-	tracing::info!(%bridge_addr, "HOST_BRIDGE listening");
-
 	let bridge_app = bridge_router(bridge_state.clone());
-	let bridge_task = tokio::spawn(async move {
-		if let Err(err) = axum::serve(bridge_listener, bridge_app).await {
-			tracing::error!(?err, "HOST_BRIDGE server failed");
+
+	let (bridge_endpoint, bridge_task) = match cli.bridge_uds.clone() {
+		#[cfg(unix)]
+		Some(uds_path) => {
+			if uds_path.exists() {
+				let _ = std::fs::remove_file(&uds_path);
+			}
+			let uds_listener = tokio::net::UnixListener::bind(&uds_path)
+				.with_context(|| format!("bind HOST_BRIDGE UDS on {}", uds_path.display()))?;
+			tracing::info!(uds = %uds_path.display(), "HOST_BRIDGE listening on UDS");
+			let task = tokio::spawn(async move {
+				if let Err(err) = axum::serve(uds_listener, bridge_app).await {
+					tracing::error!(?err, "HOST_BRIDGE UDS server failed");
+				}
+			});
+			(BridgeEndpoint::Unix(uds_path), task)
 		}
-	});
+		#[cfg(not(unix))]
+		Some(uds_path) => {
+			anyhow::bail!("--bridge-uds ({}) is only supported on Unix", uds_path.display());
+		}
+		None => {
+			let bridge_listener = TcpListener::bind(cli.bridge_addr)
+				.await
+				.with_context(|| format!("bind HOST_BRIDGE on {}", cli.bridge_addr))?;
+			let bridge_addr = bridge_listener.local_addr()?;
+			tracing::info!(%bridge_addr, "HOST_BRIDGE listening on TCP");
+			let task = tokio::spawn(async move {
+				if let Err(err) = axum::serve(bridge_listener, bridge_app).await {
+					tracing::error!(?err, "HOST_BRIDGE TCP server failed");
+				}
+			});
+			(BridgeEndpoint::Tcp(bridge_addr), task)
+		}
+	};
 
 	// 2. Spawn unmodified `workerd` process shard pool (unless `--no-spawn-workerd`).
 	let (shard_pool, workerd_base_urls) = if cli.no_spawn_workerd {
 		tracing::info!("skipping workerd spawn (--no-spawn-workerd)");
 		(None, vec![format!("http://{}", cli.workerd_ipc_addr)])
 	} else {
-		let pool = WorkerdShardPool::spawn(
+		let pool = WorkerdShardPool::spawn_with_endpoint(
 			&cli.workerd_bin,
 			cli.workerd_ipc_addr,
 			cli.workerd_shards,
-			bridge_addr,
+			bridge_endpoint.clone(),
 		)
 		.await?;
 		let urls = pool.base_urls();
@@ -92,7 +116,7 @@ async fn main() -> Result<()> {
 	let control_addr = control_listener.local_addr()?;
 	tracing::info!(%control_addr, "control API listening");
 
-	let control_app = control_router(pool_manager.clone());
+	let control_app = control_router_with_auth(pool_manager.clone(), cli.control_token.clone());
 	let control_task = tokio::spawn(async move {
 		if let Err(err) = axum::serve(control_listener, control_app).await {
 			tracing::error!(?err, "control API server failed");

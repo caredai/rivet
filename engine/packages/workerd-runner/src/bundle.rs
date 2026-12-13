@@ -134,10 +134,62 @@ impl ReleaseBundle {
 	}
 }
 
-/// Content-addressed in-memory cache of release bundles keyed by SHA-256 hex digest.
-#[derive(Default)]
+const DEFAULT_MAX_CACHED_BUNDLES: usize = 512;
+
+struct BundleCacheInner {
+	bundles: BTreeMap<String, (u64, ReleaseBundle)>,
+	next_seq: u64,
+	max_entries: usize,
+}
+
+impl BundleCacheInner {
+	fn new(max_entries: usize) -> Self {
+		Self {
+			bundles: BTreeMap::new(),
+			next_seq: 1,
+			max_entries: max_entries.max(1),
+		}
+	}
+
+	fn insert(&mut self, sha: String, bundle: ReleaseBundle) {
+		let seq = self.next_seq;
+		self.next_seq = self.next_seq.wrapping_add(1);
+		self.bundles.insert(sha, (seq, bundle));
+		while self.bundles.len() > self.max_entries {
+			if let Some(oldest_key) = self
+				.bundles
+				.iter()
+				.min_by_key(|(_, (s, _))| *s)
+				.map(|(k, _)| k.clone())
+			{
+				self.bundles.remove(&oldest_key);
+			} else {
+				break;
+			}
+		}
+	}
+
+	fn get(&mut self, sha: &str) -> Option<ReleaseBundle> {
+		let key = sha.to_ascii_lowercase();
+		if let Some((seq, bundle)) = self.bundles.get_mut(&key) {
+			*seq = self.next_seq;
+			self.next_seq = self.next_seq.wrapping_add(1);
+			Some(bundle.clone())
+		} else {
+			None
+		}
+	}
+}
+
+/// Content-addressed in-memory LRU cache of release bundles keyed by SHA-256 hex digest.
 pub struct BundleStore {
-	bundles: RwLock<BTreeMap<String, ReleaseBundle>>,
+	inner: RwLock<BundleCacheInner>,
+}
+
+impl Default for BundleStore {
+	fn default() -> Self {
+		Self::with_capacity(DEFAULT_MAX_CACHED_BUNDLES)
+	}
 }
 
 impl BundleStore {
@@ -145,10 +197,24 @@ impl BundleStore {
 		Self::default()
 	}
 
+	pub fn with_capacity(max_entries: usize) -> Self {
+		Self {
+			inner: RwLock::new(BundleCacheInner::new(max_entries)),
+		}
+	}
+
+	pub fn len(&self) -> usize {
+		self.inner.read().bundles.len()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.len() == 0
+	}
+
 	/// Inserts a bundle and returns its computed SHA-256 digest.
 	pub fn put(&self, bundle: ReleaseBundle) -> Result<String> {
 		let sha = bundle.compute_sha256()?;
-		self.bundles.write().insert(sha.clone(), bundle);
+		self.inner.write().insert(sha.clone(), bundle);
 		Ok(sha)
 	}
 
@@ -158,17 +224,14 @@ impl BundleStore {
 		if !actual.eq_ignore_ascii_case(expected_sha) {
 			bail!("bundle sha256 mismatch: expected {expected_sha}, got {actual}");
 		}
-		self.bundles
+		self.inner
 			.write()
 			.insert(expected_sha.to_ascii_lowercase(), bundle);
 		Ok(())
 	}
 
 	pub fn get(&self, sha: &str) -> Option<ReleaseBundle> {
-		self.bundles
-			.read()
-			.get(&sha.to_ascii_lowercase())
-			.cloned()
+		self.inner.write().get(sha)
 	}
 
 	/// Fetches a JSON-serialized `ReleaseBundle` from an S3/HTTP URL, optionally
@@ -238,5 +301,39 @@ mod tests {
 		let sha = store.put(bundle.clone()).expect("put bundle");
 		assert!(store.get(&sha).is_some());
 		assert!(store.put_verified("deadbeef", bundle).is_err());
+	}
+
+	#[test]
+	fn bundle_store_evicts_least_recently_used() {
+		let store = BundleStore::with_capacity(2);
+		let make = |n: u32| {
+			let mut modules = BTreeMap::new();
+			modules.insert(
+				"index.mjs".to_owned(),
+				BundleModule {
+					kind: ModuleKind::Js,
+					content: format!("export const v = {n};"),
+				},
+			);
+			ReleaseBundle {
+				main_module: "index.mjs".to_owned(),
+				compatibility_date: "2026-12-11".to_owned(),
+				compatibility_flags: vec![],
+				actors: vec!["a".to_owned()],
+				env: BTreeMap::new(),
+				modules,
+			}
+		};
+
+		let sha1 = store.put(make(1)).unwrap();
+		let sha2 = store.put(make(2)).unwrap();
+		// Touch sha1 so sha2 becomes least recently used.
+		assert!(store.get(&sha1).is_some());
+		let sha3 = store.put(make(3)).unwrap();
+
+		assert_eq!(store.len(), 2);
+		assert!(store.get(&sha1).is_some());
+		assert!(store.get(&sha2).is_none());
+		assert!(store.get(&sha3).is_some());
 	}
 }

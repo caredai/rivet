@@ -14,9 +14,33 @@ const DISPATCHER_MJS: &str =
 const ACTOR_SHIM_MJS: &str =
 	include_str!("../../../../rivetkit-typescript/packages/workerd-driver/src/actor-shim.mjs");
 
+/// Endpoint where `workerd` connects back to the Rust `HOST_BRIDGE`.
+#[derive(Debug, Clone)]
+pub enum BridgeEndpoint {
+	Tcp(SocketAddr),
+	Unix(PathBuf),
+}
+
+impl BridgeEndpoint {
+	pub fn capnp_address(&self) -> String {
+		match self {
+			Self::Tcp(addr) => addr.to_string(),
+			Self::Unix(path) => format!("unix:{}", path.display()),
+		}
+	}
+}
+
 /// Renders a Cap'n Proto configuration for an unmodified `workerd` process running
 /// the Rivet Dispatcher Worker with `workerLoader` and `HOST_BRIDGE`.
 pub fn render_workerd_capnp(ipc_addr: SocketAddr, bridge_addr: SocketAddr) -> String {
+	render_workerd_capnp_with_endpoint(ipc_addr, &BridgeEndpoint::Tcp(bridge_addr))
+}
+
+pub fn render_workerd_capnp_with_endpoint(
+	ipc_addr: SocketAddr,
+	bridge_endpoint: &BridgeEndpoint,
+) -> String {
+	let bridge_addr = bridge_endpoint.capnp_address();
 	format!(
 		r#"using Workerd = import "/workerd/workerd.capnp";
 
@@ -61,6 +85,14 @@ impl WorkerdSupervisor {
 		ipc_addr: SocketAddr,
 		bridge_addr: SocketAddr,
 	) -> Result<Self> {
+		Self::spawn_with_endpoint(workerd_bin, ipc_addr, &BridgeEndpoint::Tcp(bridge_addr))
+	}
+
+	pub fn spawn_with_endpoint(
+		workerd_bin: &Path,
+		ipc_addr: SocketAddr,
+		bridge_endpoint: &BridgeEndpoint,
+	) -> Result<Self> {
 		let workdir = TempDir::new().context("create workerd runtime temp dir")?;
 		let dir = workdir.path();
 
@@ -70,13 +102,13 @@ impl WorkerdSupervisor {
 			.context("write actor-shim.mjs")?;
 
 		let capnp_path: PathBuf = dir.join("workerd.capnp");
-		let capnp_src = render_workerd_capnp(ipc_addr, bridge_addr);
+		let capnp_src = render_workerd_capnp_with_endpoint(ipc_addr, bridge_endpoint);
 		std::fs::write(&capnp_path, capnp_src).context("write workerd.capnp")?;
 
 		tracing::info!(
 			bin = %workerd_bin.display(),
 			ipc = %ipc_addr,
-			bridge = %bridge_addr,
+			bridge = %bridge_endpoint.capnp_address(),
 			"spawning workerd child process"
 		);
 
@@ -114,6 +146,21 @@ impl WorkerdShardPool {
 		shards: usize,
 		bridge_addr: SocketAddr,
 	) -> Result<Self> {
+		Self::spawn_with_endpoint(
+			workerd_bin,
+			first_ipc_addr,
+			shards,
+			BridgeEndpoint::Tcp(bridge_addr),
+		)
+		.await
+	}
+
+	pub async fn spawn_with_endpoint(
+		workerd_bin: &Path,
+		first_ipc_addr: SocketAddr,
+		shards: usize,
+		bridge_endpoint: BridgeEndpoint,
+	) -> Result<Self> {
 		if shards == 0 {
 			bail!("workerd_shards must be >= 1");
 		}
@@ -135,14 +182,23 @@ impl WorkerdShardPool {
 		for (shard_idx, ipc_addr) in addrs.iter().copied().enumerate() {
 			let bin = workerd_bin.to_path_buf();
 			let shard_cancel = cancel.clone();
+			let shard_bridge = bridge_endpoint.clone();
 
-			let mut initial = Some(WorkerdSupervisor::spawn(&bin, ipc_addr, bridge_addr)?);
+			let mut initial = Some(WorkerdSupervisor::spawn_with_endpoint(
+				&bin,
+				ipc_addr,
+				&shard_bridge,
+			)?);
 			let task = tokio::spawn(async move {
 				let mut backoff = Duration::from_millis(200);
 				loop {
 					let mut sup = match initial.take() {
 						Some(s) => s,
-						None => match WorkerdSupervisor::spawn(&bin, ipc_addr, bridge_addr) {
+						None => match WorkerdSupervisor::spawn_with_endpoint(
+							&bin,
+							ipc_addr,
+							&shard_bridge,
+						) {
 							Ok(s) => s,
 							Err(err) => {
 								tracing::error!(shard = shard_idx, ?err, "failed to respawn workerd shard");

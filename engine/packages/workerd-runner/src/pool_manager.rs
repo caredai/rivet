@@ -247,38 +247,83 @@ impl PoolManager {
 	}
 }
 
+#[derive(Clone)]
+struct ControlState {
+	manager: PoolManager,
+	control_token: Option<Arc<String>>,
+}
+
+impl ControlState {
+	fn authorize(&self, headers: &axum::http::HeaderMap) -> Result<(), Response> {
+		let Some(expected) = &self.control_token else {
+			return Ok(());
+		};
+		let provided = headers
+			.get(axum::http::header::AUTHORIZATION)
+			.and_then(|v| v.to_str().ok())
+			.and_then(|s| s.strip_prefix("Bearer "));
+		if provided == Some(expected.as_str()) {
+			Ok(())
+		} else {
+			Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response())
+		}
+	}
+}
+
 pub fn control_router(manager: PoolManager) -> Router {
+	control_router_with_auth(manager, None)
+}
+
+pub fn control_router_with_auth(manager: PoolManager, control_token: Option<String>) -> Router {
+	let state = ControlState {
+		manager,
+		control_token: control_token.filter(|t| !t.is_empty()).map(Arc::new),
+	};
 	Router::new()
 		.route("/health", get(handle_health))
 		.route("/pools", get(handle_list_pools))
 		.route("/pools/attach", post(handle_attach_pool))
 		.route("/pools/detach", post(handle_detach_pool))
-		.with_state(manager)
+		.with_state(state)
 }
 
 async fn handle_health() -> &'static str {
 	"ok"
 }
 
-async fn handle_list_pools(State(manager): State<PoolManager>) -> Json<Vec<PoolSummary>> {
-	Json(manager.list_pools())
+async fn handle_list_pools(
+	State(state): State<ControlState>,
+	headers: axum::http::HeaderMap,
+) -> Response {
+	if let Err(resp) = state.authorize(&headers) {
+		return resp;
+	}
+	Json(state.manager.list_pools()).into_response()
 }
 
 async fn handle_attach_pool(
-	State(manager): State<PoolManager>,
+	State(state): State<ControlState>,
+	headers: axum::http::HeaderMap,
 	Json(req): Json<AttachPoolRequest>,
 ) -> Response {
-	match manager.attach_pool(req).await {
+	if let Err(resp) = state.authorize(&headers) {
+		return resp;
+	}
+	match state.manager.attach_pool(req).await {
 		Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
 		Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
 	}
 }
 
 async fn handle_detach_pool(
-	State(manager): State<PoolManager>,
+	State(state): State<ControlState>,
+	headers: axum::http::HeaderMap,
 	Json(req): Json<DetachPoolRequest>,
 ) -> Response {
-	if manager.detach_pool(&req.namespace, &req.pool_name).await {
+	if let Err(resp) = state.authorize(&headers) {
+		return resp;
+	}
+	if state.manager.detach_pool(&req.namespace, &req.pool_name).await {
 		StatusCode::NO_CONTENT.into_response()
 	} else {
 		StatusCode::NOT_FOUND.into_response()

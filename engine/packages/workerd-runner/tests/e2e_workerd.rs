@@ -752,3 +752,161 @@ export const actors = {
 	supervisor.shutdown().await;
 	bridge_task.abort();
 }
+
+#[tokio::test]
+async fn e2e_control_api_requires_bearer_token() {
+	let store = Arc::new(BundleStore::new());
+	let bridge = BridgeState::new(store);
+	let manager = rivet_workerd_runner::pool_manager::PoolManager::new(
+		bridge,
+		"http://127.0.0.1:1".to_owned(),
+	);
+	let app = rivet_workerd_runner::pool_manager::control_router_with_auth(
+		manager,
+		Some("super-secret-control-token".to_owned()),
+	);
+
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let task = tokio::spawn(async move {
+		let _ = axum::serve(listener, app).await;
+	});
+
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+	let base = format!("http://{addr}");
+
+	let health = client.get(format!("{base}/health")).send().await.unwrap();
+	assert_eq!(health.status(), 200);
+
+	let unauth = client.get(format!("{base}/pools")).send().await.unwrap();
+	assert_eq!(unauth.status(), 401);
+
+	let wrong = client
+		.get(format!("{base}/pools"))
+		.header("authorization", "Bearer wrong")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(wrong.status(), 401);
+
+	let ok = client
+		.get(format!("{base}/pools"))
+		.header("authorization", "Bearer super-secret-control-token")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(ok.status(), 200);
+
+	task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_real_workerd_over_unix_domain_socket_bridge() {
+	let Some(workerd_bin) = find_workerd_binary() else {
+		eprintln!("skipping e2e_real_workerd_over_unix_domain_socket_bridge: workerd binary not built yet");
+		return;
+	};
+
+	let mut modules = BTreeMap::new();
+	modules.insert(
+		"index.mjs".to_owned(),
+		BundleModule {
+			kind: ModuleKind::Js,
+			content: r#"
+export const actors = {
+  udsEcho: {
+    actions: {
+      echo(c, msg) { return { via: "uds", msg }; },
+    },
+  },
+};
+"#
+			.to_owned(),
+		},
+	);
+	let bundle = ReleaseBundle {
+		main_module: "index.mjs".to_owned(),
+		compatibility_date: "2026-12-11".to_owned(),
+		compatibility_flags: vec![],
+		actors: vec!["udsEcho".to_owned()],
+		env: BTreeMap::new(),
+		modules,
+	};
+
+	let store = Arc::new(BundleStore::new());
+	let sha = store.put(bundle).unwrap();
+	let bridge = BridgeState::new(store);
+	bridge.register_pool_token("ns-uds", "pool-uds", "tok-uds".to_owned());
+
+	let uds_dir = tempfile::TempDir::new().unwrap();
+	let uds_path = uds_dir.path().join("bridge.sock");
+	let uds_listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
+	let bridge_task = tokio::spawn(async move {
+		let _ = axum::serve(uds_listener, bridge_router(bridge)).await;
+	});
+
+	let ipc_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let ipc_addr = ipc_probe.local_addr().unwrap();
+	drop(ipc_probe);
+
+	let supervisor = WorkerdSupervisor::spawn_with_endpoint(
+		&workerd_bin,
+		ipc_addr,
+		&rivet_workerd_runner::supervisor::BridgeEndpoint::Unix(uds_path),
+	)
+	.expect("spawn workerd with UDS bridge");
+
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+	let base = format!("http://{ipc_addr}");
+	for _ in 0..50 {
+		if let Ok(r) = client.get(format!("{base}/health")).send().await {
+			if r.status().is_success() {
+				break;
+			}
+		}
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+
+	let start = client
+		.post(format!("{base}/internal/actor/start"))
+		.header("x-rivet-cache-key", format!("ns-uds:pool-uds:{sha}"))
+		.header("x-rivet-bundle-sha", &sha)
+		.header("x-rivet-pool-token", "tok-uds")
+		.header("x-rivet-namespace", "ns-uds")
+		.header("x-rivet-pool", "pool-uds")
+		.json(&serde_json::json!({
+			"actor_id": "uds-1",
+			"actor_name": "udsEcho",
+			"key": ["k"],
+			"is_new": true,
+			"capability_token": "cap-uds",
+		}))
+		.send()
+		.await
+		.expect("start over UDS bridge");
+	assert!(start.status().is_success(), "start status: {}", start.status());
+
+	let res: Value = client
+		.post(format!("{base}/internal/actor/action"))
+		.header("x-rivet-cache-key", format!("ns-uds:pool-uds:{sha}"))
+		.header("x-rivet-bundle-sha", &sha)
+		.header("x-rivet-pool-token", "tok-uds")
+		.header("x-rivet-namespace", "ns-uds")
+		.header("x-rivet-pool", "pool-uds")
+		.json(&serde_json::json!({
+			"actor_id": "uds-1",
+			"name": "echo",
+			"args": ["hello-unix-socket"],
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(res["result"], serde_json::json!({ "via": "uds", "msg": "hello-unix-socket" }));
+
+	supervisor.shutdown().await;
+	bridge_task.abort();
+}
