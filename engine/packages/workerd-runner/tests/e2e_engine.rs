@@ -331,7 +331,122 @@ async fn e2e_three_way_rivet_engine_workerd_runner_depot_sqlite() {
 	let ping_json: Value = http_resp.json().await.expect("parse ping json");
 	assert_eq!(ping_json["pong"], true);
 
+	// 5b. Quick SQLite write/read latency benchmark over HOST_BRIDGE -> Depot SQLite.
+	let bench_start = std::time::Instant::now();
+	for i in 0..25 {
+		let _: Value = handle
+			.action("addNote", vec![serde_json::json!(format!("bench-{i}"))])
+			.await
+			.expect("bench addNote");
+	}
+	let bench_elapsed = bench_start.elapsed();
+	let after_bench: Value = handle
+		.action("listNotes", Vec::<Value>::new())
+		.await
+		.expect("listNotes after bench");
+	assert_eq!(after_bench["items"].as_array().unwrap().len(), 28);
+	eprintln!(
+		"[bench] workerd isolate -> HOST_BRIDGE -> Depot SQLite: 25 INSERTs in {:?} ({:.2} ms/op)",
+		bench_elapsed,
+		bench_elapsed.as_secs_f64() * 1000.0 / 25.0
+	);
+
+	// 5c. Dual-Runner coexistence: attach a Native Rust Runner (`native-pool`) to the SAME rivet-engine!
+	let mut native_registry = rivetkit_core::CoreRegistry::new();
+	let native_cfg = rivetkit_core::ActorConfig {
+		has_state: false,
+		has_database: false,
+		..rivetkit_core::ActorConfig::default()
+	};
+	native_registry.register(
+		"nativeCounter",
+		rivetkit_core::ActorFactory::new(native_cfg, |mut start| {
+			Box::pin(async move {
+				let mut count: i64 = 0;
+				while let Some(ev) = start.events.recv().await {
+					match ev {
+						rivetkit_core::ActorEvent::Action { name, reply, .. } => {
+							if name == "inc" {
+								count += 1;
+							}
+							let mut buf = Vec::new();
+							ciborium::into_writer(
+								&serde_json::json!({ "runner": "native", "count": count }),
+								&mut buf,
+							)
+							.unwrap();
+							reply.send(Ok(buf));
+						}
+						rivetkit_core::ActorEvent::RunGracefulCleanup { reply, .. }
+						| rivetkit_core::ActorEvent::ConnectionPreflight { reply, .. }
+						| rivetkit_core::ActorEvent::ConnectionOpen { reply, .. }
+						| rivetkit_core::ActorEvent::SubscribeRequest { reply, .. }
+						| rivetkit_core::ActorEvent::DisconnectConn { reply, .. }
+						| rivetkit_core::ActorEvent::RunWake { reply, .. } => {
+							reply.send(Ok(()));
+						}
+						rivetkit_core::ActorEvent::SerializeState { reply, .. } => {
+							reply.send(Ok(vec![]));
+						}
+						_ => {}
+					}
+				}
+				Ok(())
+			})
+		}),
+	);
+
+	let native_cancel = tokio_util::sync::CancellationToken::new();
+	let native_cancel_clone = native_cancel.clone();
+	let native_cfg_serve = rivetkit_core::ServeConfig {
+		version: 1,
+		endpoint: engine_endpoint.clone(),
+		token: Some(admin_token.to_owned()),
+		namespace: "default".to_owned(),
+		pool_name: "native-pool".to_owned(),
+		engine_spawn: rivetkit_core::EngineSpawnMode::Never,
+		..rivetkit_core::ServeConfig::default()
+	};
+	let native_task = tokio::spawn(async move {
+		let _ = native_registry
+			.serve_with_config(native_cfg_serve, native_cancel_clone)
+			.await;
+	});
+	tokio::time::sleep(Duration::from_millis(800)).await;
+
+	let native_client = Client::new(
+		ClientConfig::new(&engine_endpoint)
+			.token(admin_token)
+			.namespace("default")
+			.pool_name("native-pool")
+			.encoding(EncodingKind::Json)
+			.transport(TransportKind::WebSocket)
+			.disable_metadata_lookup(true),
+	);
+	let native_handle = native_client
+		.get_or_create("nativeCounter", vec!["n-1".into()], GetOrCreateOptions::default())
+		.expect("create native actor handle");
+	let n1: Value = native_handle
+		.action("inc", Vec::<Value>::new())
+		.await
+		.expect("native inc #1");
+	assert_eq!(n1, serde_json::json!({ "runner": "native", "count": 1 }));
+
+	// Confirm isolate-pool is still healthy alongside native-pool on the same rivet-engine.
+	let ping_again = handle
+		.fetch(
+			"/ping",
+			reqwest::Method::GET,
+			reqwest::header::HeaderMap::new(),
+			None,
+		)
+		.await
+		.expect("isolate ping alongside native runner");
+	assert_eq!(ping_again.status(), 200);
+
 	// 6. Graceful drain & shutdown.
+	native_cancel.cancel();
+	let _ = native_task.await;
 	pool_manager.drain_all().await;
 	supervisor.shutdown().await;
 	bridge_task.abort();

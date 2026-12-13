@@ -1107,3 +1107,122 @@ export const actors = {
 	shard_pool.shutdown().await;
 	bridge_task.abort();
 }
+
+#[tokio::test]
+async fn e2e_real_workerd_100_pools_density_and_cold_start_p99() {
+	let Some(workerd_bin) = find_workerd_binary() else {
+		eprintln!("skipping e2e_real_workerd_100_pools_density_and_cold_start_p99: workerd binary not built yet");
+		return;
+	};
+
+	const POOL_COUNT: usize = 100;
+	let store = Arc::new(BundleStore::with_capacity(256));
+	let bridge = BridgeState::new(store.clone());
+
+	let mut pools = Vec::with_capacity(POOL_COUNT);
+	for i in 0..POOL_COUNT {
+		let mut modules = BTreeMap::new();
+		modules.insert(
+			"index.mjs".to_owned(),
+			BundleModule {
+				kind: ModuleKind::Js,
+				content: format!(
+					"export const actors = {{ tenant: {{ actions: {{ id() {{ return {i}; }} }} }} }};"
+				),
+			},
+		);
+		let bundle = ReleaseBundle {
+			main_module: "index.mjs".to_owned(),
+			compatibility_date: "2026-12-11".to_owned(),
+			compatibility_flags: vec![],
+			actors: vec!["tenant".to_owned()],
+			env: BTreeMap::new(),
+			modules,
+		};
+		let sha = store.put(bundle).unwrap();
+		let ns = format!("ns-{i}");
+		let pool = format!("pool-{i}");
+		let tok = format!("tok-{i}");
+		bridge.register_pool_token(&ns, &pool, tok.clone());
+		pools.push((i, ns, pool, tok, sha));
+	}
+
+	let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let bridge_addr = bridge_listener.local_addr().unwrap();
+	let bridge_task = tokio::spawn(async move {
+		let _ = axum::serve(bridge_listener, bridge_router(bridge)).await;
+	});
+
+	let ipc_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let ipc_addr = ipc_probe.local_addr().unwrap();
+	drop(ipc_probe);
+
+	let supervisor = WorkerdSupervisor::spawn(&workerd_bin, ipc_addr, bridge_addr)
+		.expect("spawn workerd");
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+	let base = format!("http://{ipc_addr}");
+
+	for _ in 0..50 {
+		if let Ok(r) = client.get(format!("{base}/health")).send().await {
+			if r.status().is_success() {
+				break;
+			}
+		}
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+
+	let mut cold_start_ms = Vec::with_capacity(POOL_COUNT);
+	for (i, ns, pool, tok, sha) in &pools {
+		let t0 = std::time::Instant::now();
+		let start = client
+			.post(format!("{base}/internal/actor/start"))
+			.header("x-rivet-cache-key", format!("{ns}:{pool}:{sha}"))
+			.header("x-rivet-bundle-sha", sha)
+			.header("x-rivet-pool-token", tok)
+			.header("x-rivet-namespace", ns)
+			.header("x-rivet-pool", pool)
+			.json(&serde_json::json!({
+				"actor_id": format!("actor-{i}"),
+				"actor_name": "tenant",
+				"key": [format!("k-{i}")],
+				"is_new": true,
+				"capability_token": format!("cap-{i}"),
+			}))
+			.send()
+			.await
+			.expect("start tenant isolate");
+		assert!(start.status().is_success());
+		cold_start_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+		let res: Value = client
+			.post(format!("{base}/internal/actor/action"))
+			.header("x-rivet-cache-key", format!("{ns}:{pool}:{sha}"))
+			.header("x-rivet-bundle-sha", sha)
+			.header("x-rivet-pool-token", tok)
+			.header("x-rivet-namespace", ns)
+			.header("x-rivet-pool", pool)
+			.json(&serde_json::json!({
+				"actor_id": format!("actor-{i}"),
+				"name": "id",
+				"args": [],
+			}))
+			.send()
+			.await
+			.unwrap()
+			.json()
+			.await
+			.unwrap();
+		assert_eq!(res["result"], serde_json::json!(i));
+	}
+
+	cold_start_ms.sort_by(|a, b| a.total_cmp(b));
+	let p50 = cold_start_ms[POOL_COUNT / 2];
+	let p99 = cold_start_ms[(POOL_COUNT * 99) / 100];
+	eprintln!(
+		"[bench] 100 distinct pools in 1 workerd process: cold-start p50={p50:.2}ms p99={p99:.2}ms"
+	);
+	assert!(p99 < 200.0, "expected 100-pool cold start p99 < 200ms, got {p99:.2}ms");
+
+	supervisor.shutdown().await;
+	bridge_task.abort();
+}
