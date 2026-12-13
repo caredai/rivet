@@ -2316,6 +2316,33 @@ pub(crate) async fn select_allocation(
 	pool_name: &str,
 	name: &str,
 ) -> Result<Option<wire::ActorAllocation>> {
+	if let Some(alloc) = select_allocation_once(ctx, actor_id, namespace, pool_name, name).await? {
+		return Ok(Some(alloc));
+	}
+
+	if crate::wake_pool::is_enabled() {
+		crate::wake_pool::notify_wake_pool(namespace, pool_name, name, "no_capacity");
+		let deadline = tokio::time::Instant::now() + crate::wake_pool::wait_timeout();
+		while tokio::time::Instant::now() < deadline {
+			tokio::time::sleep(crate::wake_pool::poll_interval()).await;
+			if let Some(alloc) =
+				select_allocation_once(ctx, actor_id, namespace, pool_name, name).await?
+			{
+				return Ok(Some(alloc));
+			}
+		}
+	}
+
+	Ok(None)
+}
+
+async fn select_allocation_once(
+	ctx: &EngineContext,
+	actor_id: &[u8],
+	namespace: &str,
+	pool_name: &str,
+	name: &str,
+) -> Result<Option<wire::ActorAllocation>> {
 	// The ring pick also reads the legacy index, so once the ring is open it is the only read.
 	if crate::envoy_ring::ring_open(ctx) {
 		let allocation = crate::envoy_ring::pick_envoy(ctx, namespace, pool_name, name).await?;

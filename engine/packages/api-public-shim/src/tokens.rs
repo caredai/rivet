@@ -256,6 +256,9 @@ pub(crate) fn route_access(
 		("GET", p) if p.starts_with("/pools/") && p.ends_with("/nodes") => {
 			(ResourceKind::Runner, OperationKind::List)
 		}
+		("GET", p) if p.starts_with("/internal/pools/") && p.ends_with("/activity") => {
+			(ResourceKind::RunnerPool, OperationKind::Read)
+		}
 		(_, p) if p.starts_with("/pools/") => (
 			ResourceKind::RunnerPool,
 			match method {

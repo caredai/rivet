@@ -25,6 +25,7 @@ pub mod pool_admin;
 pub mod sealed;
 pub mod services;
 pub mod validation;
+pub mod wake_pool;
 pub use metrics::{
 	ACTOR_FORKS, ENVOY_DRAIN_EVICTIONS, ENVOY_INDEX_UPSERTS, ENVOY_VERSION_EVICTIONS,
 	STARTUP_PHASE_DURATION, STORAGE_OPERATION_DURATION,

@@ -61,6 +61,10 @@ pub fn router_with_retry_budget(
 		.route("/datacenters", get(routes::list_datacenters))
 		.route("/pools", get(routes::list_pools))
 		.route("/pools/{pool}/nodes", get(routes::list_pool_nodes))
+		.route(
+			"/internal/pools/{pool}/activity",
+			get(routes::pool_activity),
+		)
 		.route("/namespaces", get(routes::list_namespaces))
 		.route("/namespaces", post(routes::create_namespace))
 		.route(

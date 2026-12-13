@@ -138,8 +138,19 @@ async fn e2e_three_way_rivet_engine_workerd_runner_depot_sqlite() {
 	let metrics_port = free_port().await;
 	let admin_token = "e2e-admin-token";
 
+	// Start a mock `cared-controller` WakePool webhook listener that dynamically attaches
+	// `cold-isolate-pool` on demand when Pegboard reports no capacity.
+	let wake_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let wake_addr = wake_listener.local_addr().unwrap();
+	let wake_url = format!("http://{wake_addr}/internal/wake-pool");
+	let wake_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+	let wake_pool_manager_slot: Arc<tokio::sync::RwLock<Option<PoolManager>>> =
+		Arc::new(tokio::sync::RwLock::new(None));
+
 	let mut engine_child = Command::new(&engine_bin)
 		.env("RIVET__AUTH__ADMIN_TOKEN", admin_token)
+		.env("RIVET_WAKE_POOL_WEBHOOK_URL", &wake_url)
+		.env("RIVET_WAKE_POOL_WAIT_MS", "8000")
 		.env("RIVET__GUARD__HOST", "127.0.0.1")
 		.env("RIVET__GUARD__PORT", guard_port.to_string())
 		.env("RIVET__API_PEER__HOST", "127.0.0.1")
@@ -223,6 +234,46 @@ async fn e2e_three_way_rivet_engine_workerd_runner_depot_sqlite() {
 
 	// 3. Attach `isolate-pool` over real Pegboard Envoy WebSocket to rivet-engine.
 	let pool_manager = PoolManager::new(bridge, workerd_url);
+	*wake_pool_manager_slot.write().await = Some(pool_manager.clone());
+
+	let wake_hits_srv = wake_hits.clone();
+	let wake_pm_srv = wake_pool_manager_slot.clone();
+	let wake_engine_ep = engine_endpoint.clone();
+	let wake_admin_tok = admin_token.to_owned();
+	let wake_app = axum::Router::new().route(
+		"/internal/wake-pool",
+		axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+			let hits = wake_hits_srv.clone();
+			let pm_slot = wake_pm_srv.clone();
+			let ep = wake_engine_ep.clone();
+			let tok = wake_admin_tok.clone();
+			async move {
+				hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				let ns = body["rivet_namespace"].as_str().unwrap_or("default").to_owned();
+				let pool = body["pool_name"].as_str().unwrap_or("").to_owned();
+				if pool == "cold-isolate-pool" {
+					if let Some(pm) = pm_slot.read().await.clone() {
+						let _ = pm
+							.attach_pool(AttachPoolRequest {
+								endpoint: ep,
+								namespace: ns,
+								pool_name: pool,
+								token: Some(tok),
+								version: 1,
+								bundle: Some(sqlite_notes_bundle()),
+								bundle_url: None,
+								bundle_sha256: None,
+							})
+							.await;
+					}
+				}
+				axum::http::StatusCode::OK
+			}
+		}),
+	);
+	let wake_task = tokio::spawn(async move {
+		let _ = axum::serve(wake_listener, wake_app).await;
+	});
 	let summary = pool_manager
 		.attach_pool(AttachPoolRequest {
 			endpoint: engine_endpoint.clone(),
@@ -444,7 +495,53 @@ async fn e2e_three_way_rivet_engine_workerd_runner_depot_sqlite() {
 		.expect("isolate ping alongside native runner");
 	assert_eq!(ping_again.status(), 200);
 
+	// 5d. Verify internal `/internal/pools/{pool}/activity` endpoint for idle reaping.
+	let activity: Value = http
+		.get(format!(
+			"{engine_endpoint}/internal/pools/isolate-pool/activity?namespace=default"
+		))
+		.header("authorization", format!("Bearer {admin_token}"))
+		.send()
+		.await
+		.expect("GET /internal/pools/isolate-pool/activity")
+		.json()
+		.await
+		.expect("decode pool activity JSON");
+	assert_eq!(activity["pool"], "isolate-pool");
+	assert!(
+		activity["active_runner_count"].as_u64().unwrap_or(0) >= 1,
+		"expected active_runner_count >= 1, got {activity}"
+	);
+	assert!(
+		activity["active_actor_count"].as_u64().unwrap_or(0) >= 1,
+		"expected active_actor_count >= 1, got {activity}"
+	);
+
+	// 5e. Verify serverless scale-from-zero via Pegboard `WakePool` webhook on `cold-isolate-pool`!
+	let cold_client = Client::new(
+		ClientConfig::new(&engine_endpoint)
+			.token(admin_token)
+			.namespace("default")
+			.pool_name("cold-isolate-pool")
+			.encoding(EncodingKind::Json)
+			.transport(TransportKind::WebSocket)
+			.disable_metadata_lookup(true),
+	);
+	let cold_handle = cold_client
+		.get_or_create("notes", vec!["cold-room".into()], GetOrCreateOptions::default())
+		.expect("create cold pool actor handle");
+	let cold_res: Value = cold_handle
+		.action("addNote", vec![serde_json::json!("woken-from-zero")])
+		.await
+		.expect("cold pool woke via WakePool webhook");
+	assert_eq!(cold_res["count"], 1);
+	assert!(
+		wake_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+		"expected WakePool webhook to fire at least once"
+	);
+
 	// 6. Graceful drain & shutdown.
+	wake_task.abort();
 	native_cancel.cancel();
 	let _ = native_task.await;
 	pool_manager.drain_all().await;

@@ -291,6 +291,81 @@ pub async fn list_pool_nodes(
 	})))
 }
 
+/// Internal pool activity summary for external serverless controllers (`cared-controller`)
+/// to drive scale-to-zero idle reaping.
+pub async fn pool_activity(
+	State(ctx): State<EngineContext>,
+	Path(pool): Path<String>,
+	Query(query): Query<NamespaceQuery>,
+) -> Result<Json<Value>, ApiError> {
+	let namespace = namespace(&ctx, query.namespace.as_deref()).await?;
+	pegboard::validation::pool_name(&pool)?;
+
+	let envoy_page =
+		pegboard::index::list_active_envoy_states_page(&ctx, &namespace.name, &pool, None).await?;
+	let active_runner_count = envoy_page.envoys.len();
+
+	let names_val = actor_names(&ctx, &namespace.name).await?;
+	let names: Vec<String> = names_val
+		.as_object()
+		.map(|map| map.keys().cloned().collect())
+		.unwrap_or_default();
+	let mut active_actor_count: usize = 0;
+	let mut sleeping_actor_count: usize = 0;
+
+	for name in names {
+		let mut after = None;
+		loop {
+			let page =
+				pegboard::index::list_actors(&ctx, &namespace, &name, after, LIST_PAGE_SIZE, false)
+					.await?;
+			let ctx_ref = &ctx;
+			let ns_ref = &namespace;
+			let reads = futures_util::stream::iter(page.actors.iter().cloned())
+				.map(|entry| async move {
+					let actor_id = Id::from_slice(&entry.actor_id)?;
+					let (_group, read) = resolve_actor(ctx_ref, ns_ref, actor_id).await?;
+					anyhow::Ok(read.and_then(read_actor_of))
+				})
+				.buffered(ACTOR_READ_CONCURRENCY)
+				.collect::<Vec<_>>()
+				.await;
+
+			for item in reads {
+				if let Some(actor) = item? {
+					if actor.data.pool_name != pool || actor.destroyed {
+						continue;
+					}
+					match actor.phase {
+						Some(wire::ActorPhase::Sleeping(_)) => sleeping_actor_count += 1,
+						Some(
+							wire::ActorPhase::Initializing(_)
+							| wire::ActorPhase::Starting(_)
+							| wire::ActorPhase::Running(_)
+							| wire::ActorPhase::Stopping(_),
+						) => active_actor_count += 1,
+						_ => {}
+					}
+				}
+			}
+
+			after = page.cursor;
+			if after.is_none() {
+				break;
+			}
+		}
+	}
+
+	Ok(Json(json!({
+		"namespace": namespace.name,
+		"pool": pool,
+		"active_runner_count": active_runner_count,
+		"active_actor_count": active_actor_count,
+		"sleeping_actor_count": sleeping_actor_count,
+		"next_alarm_unix_ms": null,
+	})))
+}
+
 /// One node of a pool listing, with main's runner fields under node names.
 fn node_json(
 	namespace: &str,
