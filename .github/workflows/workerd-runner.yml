@@ -6,8 +6,11 @@ on:
       - "*-cared"
     paths:
       - "engine/packages/workerd-runner/**"
+      - "engine/packages/pegboard/**"
+      - "engine/packages/api-public-shim/**"
       - "rivetkit-typescript/packages/workerd-driver/**"
       - "docker/workerd-runner/**"
+      - "docker/engine/**"
       - ".github/workflows/workerd-runner.yml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -108,3 +111,52 @@ jobs:
             WORKERD_VERSION=${{ env.WORKERD_VERSION }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  docker-engine:
+    name: Build rivet-engine Docker image
+    runs-on: ubuntu-latest
+    needs: [test]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push_image)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/rivet-engine
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+
+      - name: Build and push rivet-engine image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/engine/Dockerfile
+          target: engine-slim
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push_image) }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            CARGO_BUILD_MODE=release
+            STRIP_BINARY=true
+          cache-from: type=gha,scope=rivet-engine
+          cache-to: type=gha,scope=rivet-engine,mode=max
