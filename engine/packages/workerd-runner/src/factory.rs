@@ -34,28 +34,34 @@ impl WorkerdDispatchTarget {
 	}
 
 	async fn post_json(&self, path: &str, payload: &Value) -> Result<Value> {
+		let started = std::time::Instant::now();
 		let url = format!("{}{}", self.workerd_base_url, path);
-		let resp = self
-			.client
-			.post(&url)
-			.header(HEADER_CACHE_KEY, self.cache_key())
-			.header(HEADER_BUNDLE_SHA, &self.bundle_sha)
-			.header(HEADER_POOL_TOKEN, &self.pool_token)
-			.header(HEADER_NAMESPACE, &self.namespace)
-			.header(HEADER_POOL, &self.pool)
-			.json(payload)
-			.send()
-			.await
-			.with_context(|| format!("dispatch POST {path} to workerd"))?;
+		let res: Result<Value> = async {
+			let resp = self
+				.client
+				.post(&url)
+				.header(HEADER_CACHE_KEY, self.cache_key())
+				.header(HEADER_BUNDLE_SHA, &self.bundle_sha)
+				.header(HEADER_POOL_TOKEN, &self.pool_token)
+				.header(HEADER_NAMESPACE, &self.namespace)
+				.header(HEADER_POOL, &self.pool)
+				.json(payload)
+				.send()
+				.await
+				.with_context(|| format!("dispatch POST {path} to workerd"))?;
 
-		let status = resp.status();
-		if !status.is_success() {
-			let body = resp.text().await.unwrap_or_default();
-			bail!("workerd {path} failed with HTTP {status}: {body}");
+			let status = resp.status();
+			if !status.is_success() {
+				let body = resp.text().await.unwrap_or_default();
+				bail!("workerd {path} failed with HTTP {status}: {body}");
+			}
+			resp.json::<Value>()
+				.await
+				.with_context(|| format!("decode JSON response from workerd {path}"))
 		}
-		resp.json::<Value>()
-			.await
-			.with_context(|| format!("decode JSON response from workerd {path}"))
+		.await;
+		crate::metrics::global_metrics().record_isolate_request(started.elapsed(), res.is_ok());
+		res
 	}
 }
 

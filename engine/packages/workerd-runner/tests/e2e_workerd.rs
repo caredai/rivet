@@ -910,3 +910,200 @@ export const actors = {
 	supervisor.shutdown().await;
 	bridge_task.abort();
 }
+
+#[tokio::test]
+async fn e2e_real_workerd_noisy_neighbor_isolation_and_metrics() {
+	let Some(workerd_bin) = find_workerd_binary() else {
+		eprintln!("skipping e2e_real_workerd_noisy_neighbor_isolation_and_metrics: workerd binary not built yet");
+		return;
+	};
+
+	let make_bundle = |actor_name: &str, code: &str| {
+		let mut modules = BTreeMap::new();
+		modules.insert(
+			"index.mjs".to_owned(),
+			BundleModule {
+				kind: ModuleKind::Js,
+				content: code.to_owned(),
+			},
+		);
+		ReleaseBundle {
+			main_module: "index.mjs".to_owned(),
+			compatibility_date: "2026-12-11".to_owned(),
+			compatibility_flags: vec![],
+			actors: vec![actor_name.to_owned()],
+			env: BTreeMap::new(),
+			modules,
+		}
+	};
+
+	// Bad neighbor: action sleeps past request timeout and another hangs/crashes.
+	let bad_bundle = make_bundle(
+		"bad",
+		r#"
+export const actors = {
+  bad: {
+    actions: {
+      hang() { return new Promise((resolve) => setTimeout(resolve, 5000)); },
+      crash() { throw new Error("boom from bad tenant"); },
+    },
+  },
+};
+"#,
+	);
+	let good_bundle = make_bundle(
+		"good",
+		r#"
+export const actors = {
+  good: {
+    actions: {
+      ping(c, x) { return { ok: true, x }; },
+    },
+  },
+};
+"#,
+	);
+
+	let store = Arc::new(BundleStore::new());
+	let bad_sha = store.put(bad_bundle).unwrap();
+	let good_sha = store.put(good_bundle).unwrap();
+	let bridge = BridgeState::new(store);
+	bridge.register_pool_token("ns-bad", "pool-bad", "tok-bad".to_owned());
+	bridge.register_pool_token("ns-good", "pool-good", "tok-good".to_owned());
+
+	let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let bridge_addr = bridge_listener.local_addr().unwrap();
+	let bridge_task = tokio::spawn(async move {
+		let _ = axum::serve(bridge_listener, bridge_router(bridge.clone())).await;
+	});
+
+	let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let first_ipc = probe.local_addr().unwrap();
+	drop(probe);
+
+	let shard_pool = WorkerdShardPool::spawn(&workerd_bin, first_ipc, 2, bridge_addr)
+		.await
+		.expect("spawn 2-shard workerd pool");
+	let urls = shard_pool.base_urls();
+	assert_eq!(urls.len(), 2);
+
+	let short_timeout_client = reqwest::Client::builder()
+		.no_proxy()
+		.timeout(Duration::from_millis(400))
+		.build()
+		.unwrap();
+
+	for u in &urls {
+		for _ in 0..50 {
+			if let Ok(r) = short_timeout_client.get(format!("{u}/health")).send().await {
+				if r.status().is_success() {
+					break;
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	}
+
+	// Start bad actor on shard 0, good actor on shard 1.
+	let start_bad = short_timeout_client
+		.post(format!("{}/internal/actor/start", urls[0]))
+		.header("x-rivet-cache-key", format!("ns-bad:pool-bad:{bad_sha}"))
+		.header("x-rivet-bundle-sha", &bad_sha)
+		.header("x-rivet-pool-token", "tok-bad")
+		.header("x-rivet-namespace", "ns-bad")
+		.header("x-rivet-pool", "pool-bad")
+		.json(&serde_json::json!({
+			"actor_id": "bad-1",
+			"actor_name": "bad",
+			"key": ["b"],
+			"is_new": true,
+			"capability_token": "cap-b",
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert!(start_bad.status().is_success());
+
+	let start_good = short_timeout_client
+		.post(format!("{}/internal/actor/start", urls[1]))
+		.header("x-rivet-cache-key", format!("ns-good:pool-good:{good_sha}"))
+		.header("x-rivet-bundle-sha", &good_sha)
+		.header("x-rivet-pool-token", "tok-good")
+		.header("x-rivet-namespace", "ns-good")
+		.header("x-rivet-pool", "pool-good")
+		.json(&serde_json::json!({
+			"actor_id": "good-1",
+			"actor_name": "good",
+			"key": ["g"],
+			"is_new": true,
+			"capability_token": "cap-g",
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert!(start_good.status().is_success());
+
+	// Trigger hanging action + throwing action on bad tenant while good tenant serves concurrently.
+	let hang_fut = short_timeout_client
+		.post(format!("{}/internal/actor/action", urls[0]))
+		.header("x-rivet-cache-key", format!("ns-bad:pool-bad:{bad_sha}"))
+		.header("x-rivet-bundle-sha", &bad_sha)
+		.header("x-rivet-pool-token", "tok-bad")
+		.header("x-rivet-namespace", "ns-bad")
+		.header("x-rivet-pool", "pool-bad")
+		.json(&serde_json::json!({ "actor_id": "bad-1", "name": "hang", "args": [] }))
+		.send();
+
+	let good_fut = async {
+		let resp = short_timeout_client
+			.post(format!("{}/internal/actor/action", urls[1]))
+			.header("x-rivet-cache-key", format!("ns-good:pool-good:{good_sha}"))
+			.header("x-rivet-bundle-sha", &good_sha)
+			.header("x-rivet-pool-token", "tok-good")
+			.header("x-rivet-namespace", "ns-good")
+			.header("x-rivet-pool", "pool-good")
+			.json(&serde_json::json!({ "actor_id": "good-1", "name": "ping", "args": [42] }))
+			.send()
+			.await
+			.expect("good tenant unaffected");
+		resp.json::<Value>().await.expect("decode good tenant json")
+	};
+
+	let (hang_res, good_json) = tokio::join!(hang_fut, good_fut);
+	assert!(
+		hang_res.is_err() || !hang_res.as_ref().unwrap().status().is_success(),
+		"expected slow/hanging bad tenant request to fail or time out"
+	);
+	assert_eq!(good_json["result"], serde_json::json!({ "ok": true, "x": 42 }));
+
+	// Verify /metrics Prometheus exposition on control router.
+	let ctrl_bridge = BridgeState::new(Arc::new(BundleStore::new()));
+	let manager = rivet_workerd_runner::pool_manager::PoolManager::with_shards(
+		ctrl_bridge,
+		urls.clone(),
+		Duration::from_secs(5),
+	);
+	let ctrl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let ctrl_addr = ctrl_listener.local_addr().unwrap();
+	let ctrl_task = tokio::spawn(async move {
+		let _ = axum::serve(
+			ctrl_listener,
+			rivet_workerd_runner::pool_manager::control_router(manager),
+		)
+		.await;
+	});
+	let metrics_resp = short_timeout_client
+		.get(format!("http://{ctrl_addr}/metrics"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(metrics_resp.status(), 200);
+	let metrics_text = metrics_resp.text().await.unwrap();
+	assert!(metrics_text.contains("rivet_workerd_active_pools 0"));
+	assert!(metrics_text.contains("rivet_workerd_shard_restarts_total"));
+	assert!(metrics_text.contains("rivet_workerd_bridge_sql_calls_total"));
+
+	ctrl_task.abort();
+	shard_pool.shutdown().await;
+	bridge_task.abort();
+}

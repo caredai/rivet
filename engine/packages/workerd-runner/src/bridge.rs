@@ -106,6 +106,10 @@ impl BridgeState {
 		let _ = self.actors.remove_sync(actor_id);
 	}
 
+	pub fn active_actor_count(&self) -> usize {
+		self.actors.len()
+	}
+
 	fn authorize_actor_entry(
 		&self,
 		actor_id: &str,
@@ -354,7 +358,10 @@ async fn handle_sql_execute(
 	} else {
 		Some(json_to_bind_params(req.params))
 	};
-	match ctx.sql().execute(req.sql, params).await {
+	let started = std::time::Instant::now();
+	let res = ctx.sql().execute(req.sql, params).await;
+	crate::metrics::global_metrics().record_bridge_sql(started.elapsed());
+	match res {
 		Ok(res) => Json(SqlExecuteResponse {
 			columns: res.columns,
 			rows: res
@@ -385,7 +392,10 @@ async fn handle_sql_query(
 	} else {
 		Some(json_to_bind_params(req.params))
 	};
-	match ctx.sql().query(req.sql, params).await {
+	let started = std::time::Instant::now();
+	let res = ctx.sql().query(req.sql, params).await;
+	crate::metrics::global_metrics().record_bridge_sql(started.elapsed());
+	match res {
 		Ok(res) => Json(SqlQueryResponse {
 			columns: res.columns,
 			rows: res
@@ -422,7 +432,10 @@ async fn handle_sql_batch(
 		})
 		.collect();
 
-	match ctx.sql().execute_batch(stmts).await {
+	let started = std::time::Instant::now();
+	let res = ctx.sql().execute_batch(stmts).await;
+	crate::metrics::global_metrics().record_bridge_sql(started.elapsed());
+	match res {
 		Ok(results) => {
 			let out: Vec<SqlExecuteResponse> = results
 				.into_iter()

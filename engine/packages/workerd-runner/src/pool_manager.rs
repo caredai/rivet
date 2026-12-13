@@ -281,6 +281,7 @@ pub fn control_router_with_auth(manager: PoolManager, control_token: Option<Stri
 	};
 	Router::new()
 		.route("/health", get(handle_health))
+		.route("/metrics", get(handle_metrics))
 		.route("/pools", get(handle_list_pools))
 		.route("/pools/attach", post(handle_attach_pool))
 		.route("/pools/detach", post(handle_detach_pool))
@@ -289,6 +290,26 @@ pub fn control_router_with_auth(manager: PoolManager, control_token: Option<Stri
 
 async fn handle_health() -> &'static str {
 	"ok"
+}
+
+async fn handle_metrics(State(state): State<ControlState>) -> Response {
+	let active_pools = state.manager.list_pools().len();
+	let active_actors = state.manager.bridge.active_actor_count();
+	let cached_bundles = state.manager.bridge.bundles.len();
+	let body = crate::metrics::global_metrics().render_prometheus(
+		active_pools,
+		active_actors,
+		cached_bundles,
+	);
+	(
+		StatusCode::OK,
+		[(
+			axum::http::header::CONTENT_TYPE,
+			"text/plain; version=0.0.4; charset=utf-8",
+		)],
+		body,
+	)
+		.into_response()
 }
 
 async fn handle_list_pools(

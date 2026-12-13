@@ -218,6 +218,7 @@ impl WorkerdShardPool {
 							return;
 						}
 						status = sup.child.wait() => {
+							crate::metrics::global_metrics().record_shard_restart();
 							tracing::warn!(shard = shard_idx, %ipc_addr, ?status, "workerd shard exited unexpectedly; restarting");
 							tokio::select! {
 								_ = shard_cancel.cancelled() => return,
