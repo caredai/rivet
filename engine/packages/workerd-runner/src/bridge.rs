@@ -147,7 +147,87 @@ pub fn bridge_router(state: BridgeState) -> Router {
 		.route("/bridge/actor/{actor_id}/alarm", post(handle_set_alarm))
 		.route("/bridge/actor/{actor_id}/sleep", post(handle_sleep))
 		.route("/bridge/actor/{actor_id}/destroy", post(handle_destroy))
+		.route("/bridge/outbound", post(handle_outbound_proxy))
 		.with_state(state)
+}
+
+#[derive(Deserialize)]
+struct OutboundProxyRequest {
+	url: String,
+	#[serde(default = "default_get_method")]
+	method: String,
+	#[serde(default)]
+	headers: std::collections::BTreeMap<String, String>,
+	#[serde(default)]
+	body_base64: Option<String>,
+}
+
+fn default_get_method() -> String {
+	"GET".to_owned()
+}
+
+async fn handle_outbound_proxy(
+	State(state): State<BridgeState>,
+	headers: HeaderMap,
+	Json(req): Json<OutboundProxyRequest>,
+) -> Response {
+	if let Err(resp) = state.authorize_pool(&headers) {
+		return resp;
+	}
+
+	let validated_url = match crate::outbound::validate_and_resolve_outbound_url(&req.url).await {
+		Ok(u) => u,
+		Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+	};
+
+	let method = match req.method.parse::<reqwest::Method>() {
+		Ok(m) => m,
+		Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+	};
+
+	let client = reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.build()
+		.unwrap_or_else(|_| reqwest::Client::new());
+
+	let mut builder = client.request(method, validated_url);
+	for (k, v) in req.headers {
+		if !k.eq_ignore_ascii_case("host") {
+			builder = builder.header(k, v);
+		}
+	}
+	if let Some(b64) = req.body_base64 {
+		match base64::engine::general_purpose::STANDARD.decode(&b64) {
+			Ok(bytes) => builder = builder.body(bytes),
+			Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+		}
+	}
+
+	match builder.send().await {
+		Ok(resp) => {
+			let status = resp.status().as_u16();
+			let resp_headers: std::collections::BTreeMap<String, String> = resp
+				.headers()
+				.iter()
+				.map(|(k, v)| {
+					(
+						k.as_str().to_owned(),
+						String::from_utf8_lossy(v.as_bytes()).into_owned(),
+					)
+				})
+				.collect();
+			match resp.bytes().await {
+				Ok(body) => Json(serde_json::json!({
+					"status": status,
+					"headers": resp_headers,
+					"body_base64": base64::engine::general_purpose::STANDARD.encode(body),
+				}))
+				.into_response(),
+				Err(err) => (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+			}
+		}
+		Err(err) => (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+	}
 }
 
 async fn handle_get_bundle(

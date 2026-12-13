@@ -57,14 +57,18 @@ async fn main() -> Result<()> {
 
 	if let (Some(endpoint), Some(bundle_dir)) = (cli.endpoint.clone(), cli.bundle_dir.clone()) {
 		let bundle = ReleaseBundle::from_dir(&bundle_dir)?;
-		let summary = pool_manager.attach_pool(AttachPoolRequest {
-			endpoint,
-			namespace: cli.namespace.clone(),
-			pool_name: cli.pool.clone(),
-			token: cli.token.clone(),
-			version: cli.version,
-			bundle,
-		})?;
+		let summary = pool_manager
+			.attach_pool(AttachPoolRequest {
+				endpoint,
+				namespace: cli.namespace.clone(),
+				pool_name: cli.pool.clone(),
+				token: cli.token.clone(),
+				version: cli.version,
+				bundle: Some(bundle),
+				bundle_url: None,
+				bundle_sha256: None,
+			})
+			.await?;
 		tracing::info!(
 			namespace = %summary.namespace,
 			pool = %summary.pool_name,

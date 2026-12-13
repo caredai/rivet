@@ -57,6 +57,31 @@ pub fn validate_outbound_url(raw: &str) -> Result<Url> {
 	Ok(url)
 }
 
+/// Validates an outbound URL and resolves its DNS to ensure none of the resolved
+/// addresses are private, loopback, link-local, or cloud metadata IPs.
+pub async fn validate_and_resolve_outbound_url(raw: &str) -> Result<Url> {
+	let url = validate_outbound_url(raw)?;
+	let host = url
+		.host_str()
+		.ok_or_else(|| anyhow::anyhow!("outbound URL missing host"))?;
+	let port = url.port_or_known_default().unwrap_or(80);
+
+	if host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>().is_err() {
+		let addrs = tokio::net::lookup_host((host, port)).await?;
+		let mut saw_any = false;
+		for addr in addrs {
+			saw_any = true;
+			if is_blocked_ip(addr.ip()) {
+				bail!("outbound host `{host}` resolved to disallowed IP {}", addr.ip());
+			}
+		}
+		if !saw_any {
+			bail!("outbound host `{host}` resolved to no addresses");
+		}
+	}
+	Ok(url)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

@@ -1,0 +1,277 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::get;
+use rivet_workerd_runner::bridge::{
+	BridgeState, HEADER_NAMESPACE, HEADER_POOL, HEADER_POOL_TOKEN, bridge_router,
+};
+use rivet_workerd_runner::bundle::{BundleModule, BundleStore, ModuleKind, ReleaseBundle};
+use rivet_workerd_runner::supervisor::WorkerdSupervisor;
+use serde_json::Value;
+use tokio::net::TcpListener;
+
+fn sample_counter_bundle() -> ReleaseBundle {
+	let mut modules = BTreeMap::new();
+	modules.insert(
+		"index.mjs".to_owned(),
+		BundleModule {
+			kind: ModuleKind::Js,
+			content: r#"
+export const actors = {
+  counter: {
+    state: { count: 0 },
+    actions: {
+      increment(c, amount = 1) {
+        c.state.count += amount;
+        return c.state.count;
+      },
+      getCount(c) {
+        return c.state.count;
+      },
+    },
+    onRequest(c, request) {
+      return new Response(`count=${c.state.count} actor=${c.actorId}`);
+    },
+  },
+};
+"#
+			.to_owned(),
+		},
+	);
+
+	ReleaseBundle {
+		main_module: "index.mjs".to_owned(),
+		compatibility_date: "2026-12-11".to_owned(),
+		compatibility_flags: vec!["nodejs_compat".to_owned()],
+		actors: vec!["counter".to_owned()],
+		env: BTreeMap::new(),
+		modules,
+	}
+}
+
+#[tokio::test]
+async fn fetch_bundle_from_http_s3_url_and_verify_sha256() {
+	let bundle = sample_counter_bundle();
+	let expected_sha = bundle.compute_sha256().unwrap();
+	let bundle_json = serde_json::to_string(&bundle).unwrap();
+
+	let app = Router::new().route(
+		"/releases/counter.json",
+		get(move || {
+			let body = bundle_json.clone();
+			async move { ([("content-type", "application/json")], body) }
+		}),
+	);
+
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let server = tokio::spawn(async move {
+		let _ = axum::serve(listener, app).await;
+	});
+
+	let store = BundleStore::new();
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+	let url = format!("http://{addr}/releases/counter.json");
+
+	// Mismatched SHA-256 must fail
+	assert!(
+		store
+			.fetch_from_url(&client, &url, Some("00000000"))
+			.await
+			.is_err()
+	);
+
+	// Matching SHA-256 succeeds and caches
+	let (sha, loaded) = store
+		.fetch_from_url(&client, &url, Some(&expected_sha))
+		.await
+		.unwrap();
+	assert_eq!(sha, expected_sha);
+	assert_eq!(loaded.actors, vec!["counter".to_owned()]);
+
+	server.abort();
+}
+
+#[tokio::test]
+async fn outbound_proxy_blocks_ssrf_metadata_endpoint() {
+	let store = Arc::new(BundleStore::new());
+	let bridge = BridgeState::new(store);
+	bridge.register_pool_token("ns-sec", "pool-sec", "tok-123".to_owned());
+
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let app = bridge_router(bridge);
+	let server = tokio::spawn(async move {
+		let _ = axum::serve(listener, app).await;
+	});
+
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+	let resp = client
+		.post(format!("http://{addr}/bridge/outbound"))
+		.header(HEADER_NAMESPACE, "ns-sec")
+		.header(HEADER_POOL, "pool-sec")
+		.header(HEADER_POOL_TOKEN, "tok-123")
+		.json(&serde_json::json!({
+			"url": "http://169.254.169.254/latest/meta-data/",
+			"method": "GET"
+		}))
+		.send()
+		.await
+		.unwrap();
+
+	assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+	server.abort();
+}
+
+fn find_workerd_binary() -> Option<PathBuf> {
+	if let Ok(path) = std::env::var("RIVET_WORKERD_BIN") {
+		let p = PathBuf::from(path);
+		if p.is_file() {
+			return Some(p);
+		}
+	}
+	let local_bazel = PathBuf::from("/Users/ridewindx/Code/frameworks/workerd/bazel-bin/src/workerd/server/workerd");
+	if local_bazel.is_file() {
+		return Some(local_bazel);
+	}
+	None
+}
+
+#[tokio::test]
+async fn e2e_real_workerd_dynamic_isolate_counter_lifecycle() {
+	let Some(workerd_bin) = find_workerd_binary() else {
+		eprintln!("skipping e2e_real_workerd_dynamic_isolate_counter_lifecycle: workerd binary not built yet");
+		return;
+	};
+
+	// 1. Start local HOST_BRIDGE server
+	let store = Arc::new(BundleStore::new());
+	let bundle = sample_counter_bundle();
+	let sha = store.put(bundle).unwrap();
+
+	let bridge = BridgeState::new(store);
+	bridge.register_pool_token("ns-e2e", "pool-e2e", "pool-secret".to_owned());
+
+	let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let bridge_addr = bridge_listener.local_addr().unwrap();
+	let bridge_task = tokio::spawn(async move {
+		let _ = axum::serve(bridge_listener, bridge_router(bridge)).await;
+	});
+
+	// 2. Pick a free local port for workerd IPC and spawn real workerd
+	let ipc_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let ipc_addr = ipc_probe.local_addr().unwrap();
+	drop(ipc_probe);
+
+	let supervisor = WorkerdSupervisor::spawn(&workerd_bin, ipc_addr, bridge_addr)
+		.expect("spawn real workerd process");
+
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+	let base = format!("http://{ipc_addr}");
+
+	// Wait for Dispatcher /health
+	let mut ready = false;
+	for _ in 0..50 {
+		if let Ok(r) = client.get(format!("{base}/health")).send().await {
+			if r.status().is_success() {
+				ready = true;
+				break;
+			}
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+	assert!(ready, "workerd dispatcher did not become ready on {base}");
+
+	let cache_key = format!("ns-e2e:pool-e2e:{sha}");
+	let dispatch = |path: &str, body: Value| {
+		let client = client.clone();
+		let url = format!("{base}{path}");
+		let cache_key = cache_key.clone();
+		let sha = sha.clone();
+		async move {
+			client
+				.post(url)
+				.header("x-rivet-cache-key", cache_key)
+				.header("x-rivet-bundle-sha", sha)
+				.header(HEADER_POOL_TOKEN, "pool-secret")
+				.header(HEADER_NAMESPACE, "ns-e2e")
+				.header(HEADER_POOL, "pool-e2e")
+				.json(&body)
+				.send()
+				.await
+				.unwrap()
+		}
+	};
+
+	// 3. Start actor inside dynamic V8 Isolate
+	let start_res = dispatch(
+		"/internal/actor/start",
+		serde_json::json!({
+			"actor_id": "actor-1",
+			"actor_name": "counter",
+			"key": ["room-1"],
+			"is_new": true,
+			"capability_token": "cap-1"
+		}),
+	)
+	.await;
+	assert!(
+		start_res.status().is_success(),
+		"start failed: {}",
+		start_res.text().await.unwrap_or_default()
+	);
+
+	// 4. Invoke actions inside the Isolate
+	let inc1: Value = dispatch(
+		"/internal/actor/action",
+		serde_json::json!({
+			"actor_id": "actor-1",
+			"name": "increment",
+			"args": [5]
+		}),
+	)
+	.await
+	.json()
+	.await
+	.unwrap();
+	assert_eq!(inc1["result"], 5);
+
+	let inc2: Value = dispatch(
+		"/internal/actor/action",
+		serde_json::json!({
+			"actor_id": "actor-1",
+			"name": "increment",
+			"args": [3]
+		}),
+	)
+	.await
+	.json()
+	.await
+	.unwrap();
+	assert_eq!(inc2["result"], 8);
+
+	// 5. Serialize state snapshot
+	let snap: Value = dispatch(
+		"/internal/actor/serialize-state",
+		serde_json::json!({ "actor_id": "actor-1" }),
+	)
+	.await
+	.json()
+	.await
+	.unwrap();
+	assert_eq!(snap["state"]["count"], 8);
+
+	// 6. Cleanup (sleep)
+	let cleanup_res = dispatch(
+		"/internal/actor/cleanup",
+		serde_json::json!({ "actor_id": "actor-1", "reason": "sleep" }),
+	)
+	.await;
+	assert!(cleanup_res.status().is_success());
+
+	supervisor.shutdown().await;
+	bridge_task.abort();
+}

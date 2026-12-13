@@ -170,6 +170,45 @@ impl BundleStore {
 			.get(&sha.to_ascii_lowercase())
 			.cloned()
 	}
+
+	/// Fetches a JSON-serialized `ReleaseBundle` from an S3/HTTP URL, optionally
+	/// verifying its SHA-256 digest, and caches it in the store.
+	pub async fn fetch_from_url(
+		&self,
+		client: &reqwest::Client,
+		url: &str,
+		expected_sha: Option<&str>,
+	) -> Result<(String, ReleaseBundle)> {
+		if let Some(sha) = expected_sha {
+			if let Some(cached) = self.get(sha) {
+				return Ok((sha.to_ascii_lowercase(), cached));
+			}
+		}
+
+		let resp = client
+			.get(url)
+			.send()
+			.await
+			.with_context(|| format!("fetch release bundle from {url}"))?;
+		let status = resp.status();
+		if !status.is_success() {
+			let body = resp.text().await.unwrap_or_default();
+			bail!("fetch release bundle from {url} failed with HTTP {status}: {body}");
+		}
+
+		let bundle: ReleaseBundle = resp
+			.json()
+			.await
+			.with_context(|| format!("decode ReleaseBundle JSON from {url}"))?;
+
+		if let Some(sha) = expected_sha {
+			self.put_verified(sha, bundle.clone())?;
+			Ok((sha.to_ascii_lowercase(), bundle))
+		} else {
+			let sha = self.put(bundle.clone())?;
+			Ok((sha, bundle))
+		}
+	}
 }
 
 #[cfg(test)]

@@ -28,7 +28,15 @@ pub struct AttachPoolRequest {
 	pub token: Option<String>,
 	#[serde(default = "default_version")]
 	pub version: u32,
-	pub bundle: ReleaseBundle,
+	/// Inline release bundle (optional if `bundle_url` is supplied).
+	#[serde(default)]
+	pub bundle: Option<ReleaseBundle>,
+	/// Remote S3/HTTP URL returning a JSON `ReleaseBundle`.
+	#[serde(default)]
+	pub bundle_url: Option<String>,
+	/// Optional expected SHA-256 digest when fetching from `bundle_url`.
+	#[serde(default)]
+	pub bundle_sha256: Option<String>,
 }
 
 fn default_version() -> u32 {
@@ -62,26 +70,53 @@ struct RunningPool {
 pub struct PoolManager {
 	bridge: BridgeState,
 	workerd_base_url: String,
+	/// Direct loopback client (never uses HTTP_PROXY) for local `workerd` IPC.
+	ipc_client: reqwest::Client,
+	/// External HTTP client for fetching S3/HTTP release bundles.
 	http_client: reqwest::Client,
 	pools: Arc<Mutex<BTreeMap<(String, String), RunningPool>>>,
 }
 
 impl PoolManager {
 	pub fn new(bridge: BridgeState, workerd_base_url: String) -> Self {
+		let ipc_client = reqwest::Client::builder()
+			.no_proxy()
+			.build()
+			.unwrap_or_else(|_| reqwest::Client::new());
 		Self {
 			bridge,
 			workerd_base_url,
+			ipc_client,
 			http_client: reqwest::Client::new(),
 			pools: Arc::new(Mutex::new(BTreeMap::new())),
 		}
 	}
 
-	pub fn attach_pool(&self, req: AttachPoolRequest) -> Result<PoolSummary> {
-		if req.bundle.actors.is_empty() {
-			bail!("cannot attach pool `{}/{}` with empty actors list", req.namespace, req.pool_name);
+	pub async fn attach_pool(&self, req: AttachPoolRequest) -> Result<PoolSummary> {
+		let (bundle_sha, bundle) = match (req.bundle, req.bundle_url) {
+			(Some(bundle), _) => {
+				let sha = self.bridge.bundles.put(bundle.clone())?;
+				(sha, bundle)
+			}
+			(None, Some(url)) => {
+				self.bridge
+					.bundles
+					.fetch_from_url(&self.http_client, &url, req.bundle_sha256.as_deref())
+					.await?
+			}
+			(None, None) => {
+				bail!("attach_pool requires either `bundle` or `bundle_url`");
+			}
+		};
+
+		if bundle.actors.is_empty() {
+			bail!(
+				"cannot attach pool `{}/{}` with empty actors list",
+				req.namespace,
+				req.pool_name
+			);
 		}
 
-		let bundle_sha = self.bridge.bundles.put(req.bundle.clone())?;
 		let pool_token = generate_capability_token();
 		self.bridge
 			.register_pool_token(&req.namespace, &req.pool_name, pool_token.clone());
@@ -92,11 +127,11 @@ impl PoolManager {
 			pool: req.pool_name.clone(),
 			bundle_sha: bundle_sha.clone(),
 			pool_token,
-			client: self.http_client.clone(),
+			client: self.ipc_client.clone(),
 		};
 
 		let mut registry = CoreRegistry::new();
-		for actor_name in &req.bundle.actors {
+		for actor_name in &bundle.actors {
 			let actor_cfg = ActorConfig::default();
 			let factory = build_workerd_actor_factory(actor_cfg, self.bridge.clone(), target.clone());
 			registry.register(actor_name, factory);
@@ -131,7 +166,7 @@ impl PoolManager {
 			pool_name: req.pool_name.clone(),
 			bundle_sha,
 			version: req.version,
-			actors: req.bundle.actors,
+			actors: bundle.actors,
 		};
 
 		let key = (req.namespace, req.pool_name);
@@ -208,7 +243,7 @@ async fn handle_attach_pool(
 	State(manager): State<PoolManager>,
 	Json(req): Json<AttachPoolRequest>,
 ) -> Response {
-	match manager.attach_pool(req) {
+	match manager.attach_pool(req).await {
 		Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
 		Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
 	}
